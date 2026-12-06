@@ -1,0 +1,18 @@
+
+Start-Date: 2026-11-02  06:25:14
+Commandline: /usr/bin/unattended-upgrade
+Upgrade: libssl3t64:amd64 (3.0.13-0ubuntu3.3, 3.0.13-0ubuntu3.4), openssl:amd64 (3.0.13-0ubuntu3.3, 3.0.13-0ubuntu3.4)
+End-Date: 2026-11-02  06:25:31
+
+Start-Date: 2026-11-20  14:02:10
+Commandline: apt upgrade -y
+Requested-By: itadmin (1000)
+Install: linux-image-6.8.0-49-generic:amd64 (6.8.0-49.49, automatic)
+Upgrade: linux-generic:amd64 (6.8.0.48.48, 6.8.0.49.49), curl:amd64 (8.5.0-2ubuntu10.4, 8.5.0-2ubuntu10.5)
+End-Date: 2026-11-20  14:04:55
+
+Start-Date: 2026-11-28  09:10:00
+Commandline: apt install htop
+Requested-By: itadmin (1000)
+Install: htop:amd64 (3.3.0-4build1)
+End-Date: 2026-11-28  09:10:03

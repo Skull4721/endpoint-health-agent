@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-test:
+    name: Lint + tests (Linux, SQLite and PostgreSQL)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: endpoint_health
+          POSTGRES_PASSWORD: endpoint_health
+          POSTGRES_DB: endpoint_health_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U endpoint_health"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+      - name: Ruff lint
+        run: ruff check .
+      - name: Ruff format check
+        run: ruff format --check .
+      - name: ShellCheck install script
+        run: shellcheck install/linux/install.sh
+      - name: Tests on SQLite (with coverage)
+        run: pytest --cov --cov-report=term --cov-fail-under=85
+      - name: Tests on PostgreSQL
+        env:
+          TEST_DATABASE_URL: postgresql+psycopg://endpoint_health:endpoint_health@localhost:5432/endpoint_health_test
+        run: pytest
+      - name: Real agent run on the runner, validated against the server schema
+        run: |
+          python -m eha_agent collect --pretty > report.json
+          python -c "import json; from eha_server.schemas import ReportIn; r = ReportIn.model_validate(json.load(open('report.json'))); print('valid report from', r.hostname)"
+          python -c "import json; print(json.dumps({k: v['status'] for k, v in json.load(open('report.json'))['checks'].items()}, indent=1))"
+
+  windows:
+    name: Agent tests + PowerShell checks (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+      - name: Agent tests
+        run: pytest tests/test_windows_collectors.py tests/test_linux_collectors.py tests/test_agent_core.py tests/test_agent_delivery.py
+      - name: Parse install scripts
+        shell: pwsh
+        run: |
+          $failed = $false
+          foreach ($file in Get-ChildItem install/windows/*.ps1) {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$null, [ref]$errors) | Out-Null
+            if ($errors) { $errors | ForEach-Object { Write-Error "$($file.Name): $_" }; $failed = $true }
+          }
+          if ($failed) { exit 1 }
+      - name: PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          Install-Module PSScriptAnalyzer -Scope CurrentUser -Force -ErrorAction Stop
+          $issues = Invoke-ScriptAnalyzer -Path install/windows -Recurse -Severity Error,Warning
+          $issues | Format-Table -AutoSize | Out-String -Width 200 | Write-Output
+          if ($issues | Where-Object Severity -eq 'Error') { exit 1 }
+      - name: Real agent run on the runner (smoke test)
+        # Informational: shows what the real PowerShell collectors return on a hosted runner.
+        continue-on-error: true
+        run: |
+          python -m eha_agent collect --pretty > report.json
+          python -c "import json; from eha_server.schemas import ReportIn; r = ReportIn.model_validate(json.load(open('report.json'))); print('valid report from', r.hostname)"
+          python -c "import json; print(json.dumps({k: [v['status'], v['error']] for k, v in json.load(open('report.json'))['checks'].items()}, indent=1))"

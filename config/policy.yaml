@@ -1,0 +1,163 @@
+# Compliance policy for the endpoint health server.
+#
+# Each rule has:
+#   id          stable identifier (used in CSV exports and the API)
+#   type        one of: disk_free_percent, av_enabled, av_signature_age, firewall_enabled,
+#               patch_age, encryption, local_admins, pending_reboot, max_uptime
+#   severity    critical | high | medium | low
+#   applies_to  windows and/or linux (default: both)
+#   on_unknown  warn (default) or fail: what to do when the agent could not read the value
+#   fix         guidance shown to the help desk tech on the device page: one text, or
+#               separate "windows:" / "linux:" texts so techs only see what applies
+#
+# The server reads this file at startup. Restart it after editing.
+
+version: 1
+stale_after_hours: 24
+
+rules:
+  - id: firewall-on
+    title: Host firewall is on
+    type: firewall_enabled
+    severity: critical
+    fix:
+      windows: |
+        Open "Windows Security > Firewall & network protection" and turn on every profile
+        that is off, or run as admin: Set-NetFirewallProfile -All -Enabled True.
+        If it turns itself off again, a Group Policy or third-party firewall is managing it:
+        run "gpresult /h report.html" and check Computer Configuration > Windows Defender Firewall.
+      linux: |
+        Ubuntu/Debian: allow SSH first so you do not lock yourself out ("sudo ufw allow OpenSSH"),
+        then "sudo ufw enable".
+        RHEL/Fedora: "sudo systemctl enable --now firewalld".
+
+  - id: antivirus-active
+    title: Antivirus is installed and running
+    type: av_enabled
+    severity: critical
+    applies_to: [windows]
+    params:
+      require_realtime: true
+    fix: |
+      Open "Windows Security > Virus & threat protection". If real-time protection is off,
+      turn it on. If it keeps turning off, check for a Group Policy (Computer Configuration >
+      Administrative Templates > Microsoft Defender Antivirus) or a tamper-protection setting.
+      If another antivirus is installed but shows as inactive, open its console and check its
+      license and service status. Escalate if the device shows signs of infection.
+
+  - id: av-signatures-current
+    title: Antivirus signatures are less than 3 days old
+    type: av_signature_age
+    severity: high
+    applies_to: [windows, linux]
+    params:
+      max_days: 3
+    fix:
+      windows: |
+        Run "Update-MpSignature" in an admin PowerShell, or click "Check for updates" under
+        Virus & threat protection updates. If it fails, check internet/proxy access to
+        Microsoft Update and that the Windows Update service is not disabled.
+        For a third-party antivirus, open its console and force a definitions update.
+      linux: |
+        ClamAV: run "sudo systemctl restart clamav-freshclam" and check its log with
+        "journalctl -u clamav-freshclam" for download or mirror errors.
+
+  - id: patched-30-days
+    title: Operating system updates installed within the last 30 days
+    type: patch_age
+    severity: high
+    params:
+      max_days: 30
+    fix:
+      windows: |
+        Open Settings > Windows Update, install pending updates, then restart.
+        If updates fail, note the error code and run "DISM /Online /Cleanup-Image /RestoreHealth"
+        followed by "sfc /scannow". Check that updates are not paused by a policy.
+      linux: |
+        Debian/Ubuntu: "sudo apt update && sudo apt upgrade". RHEL/Fedora: "sudo dnf upgrade".
+        Turn on unattended-upgrades or dnf-automatic so this does not happen again.
+
+  - id: disk-free-15
+    title: Every fixed disk has at least 15% free space
+    type: disk_free_percent
+    severity: medium
+    params:
+      min_percent: 15
+    fix:
+      windows: |
+        Run "cleanmgr /sageset:1" then "cleanmgr /sagerun:1", empty the Recycle Bin and check
+        the Downloads folder. "Settings > System > Storage" shows which folders are large.
+        Clearing C:\Windows\SoftwareDistribution\Download is safe after stopping the wuauserv service.
+        If the disk is simply too small, request a larger drive.
+      linux: |
+        Find large folders with "sudo du -xh / --max-depth=2 | sort -h | tail".
+        "sudo journalctl --vacuum-size=200M" and "sudo apt clean" (or "sudo dnf clean all")
+        are usually safe. If the disk is simply too small, request a larger volume.
+
+  - id: disk-encrypted
+    title: System drive is encrypted (BitLocker / LUKS)
+    type: encryption
+    severity: high
+    params:
+      scope: system
+    fix:
+      windows: |
+        If protection is "Off" but the status is FullyEncrypted, BitLocker is suspended (often
+        after a BIOS or firmware update): run "Resume-BitLocker -MountPoint C:" as admin.
+        If the drive is not encrypted, turn on BitLocker and make sure the recovery key is
+        saved to Active Directory / Entra ID before you close the ticket.
+        Windows Home has no BitLocker: check "Device encryption" in Settings or upgrade to Pro.
+      linux: |
+        LUKS cannot be turned on in place. Back up the user's data and schedule a reinstall
+        with disk encryption selected in the installer.
+
+  - id: local-admins-windows
+    title: Only approved accounts are local administrators
+    type: local_admins
+    severity: high
+    applies_to: [windows]
+    params:
+      allowed:
+        - "{hostname}\\Administrator"
+        - "{hostname}\\ITAdmin"
+        - "*\\Domain Admins"
+        - "*\\IT Helpdesk Admins"
+    fix: |
+      Confirm with the user's manager whether the extra account needs admin rights. If not,
+      remove it: "Remove-LocalGroupMember -SID S-1-5-32-544 -Member 'DOMAIN\user'".
+      An entry that looks like S-1-5-21-... is a deleted account: it is safe to remove.
+      If someone needs admin rights for one app, consider a per-app elevation rule instead.
+
+  - id: local-admins-linux
+    title: Only approved accounts have root or sudo
+    type: local_admins
+    severity: high
+    applies_to: [linux]
+    params:
+      allowed: ["root", "itadmin", "ansible"]
+    fix: |
+      Check why the account is in the sudo/wheel group. Remove it with
+      "sudo gpasswd -d <user> sudo" (or wheel). Any account other than root with UID 0 is a
+      red flag: escalate to security before changing it.
+
+  - id: no-pending-reboot
+    title: No restart pending after updates
+    type: pending_reboot
+    severity: low
+    fix:
+      windows: |
+        Ask the user to save their work and restart, or schedule a restart outside working
+        hours ("shutdown /r /t 0"). Updates are not fully applied until the restart happens.
+      linux: |
+        Schedule a restart ("sudo systemctl reboot") in the next maintenance window. The
+        packages that need it are listed in /var/run/reboot-required.pkgs (Debian/Ubuntu).
+
+  - id: uptime-30-days
+    title: Restarted within the last 30 days
+    type: max_uptime
+    severity: low
+    params:
+      max_days: 30
+    fix: |
+      Long uptimes usually mean updates are installed but not active. Arrange a restart with
+      the user. For servers, schedule it in the next maintenance window.

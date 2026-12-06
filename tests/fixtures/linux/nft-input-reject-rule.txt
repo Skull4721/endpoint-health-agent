@@ -1,0 +1,8 @@
+table inet firewalld {
+	chain filter_INPUT {
+		type filter hook input priority filter + 10; policy accept;
+		ct state established,related accept
+		jump filter_INPUT_ZONES
+		reject with icmpx admin-prohibited
+	}
+}

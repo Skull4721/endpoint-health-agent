@@ -1,0 +1,15 @@
+{
+   "blockdevices": [
+      {"name": "sda", "type": "disk", "fstype": null, "mountpoints": [null],
+         "children": [
+            {"name": "sda1", "type": "part", "fstype": "ext4", "mountpoints": ["/"]},
+            {"name": "sda2", "type": "part", "fstype": "xfs", "mountpoints": ["/srv/data", "/var/lib/backups"]}
+         ]
+      },
+      {"name": "sdb", "type": "disk", "fstype": "crypto_LUKS", "mountpoints": [null],
+         "children": [
+            {"name": "backup_crypt", "type": "crypt", "fstype": "ext4", "mountpoints": ["/mnt/backup"]}
+         ]
+      }
+   ]
+}

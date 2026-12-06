@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+{% block title %}Fleet{% endblock %}
+{% block content %}
+{% set labels = {"noncompliant": "Non-compliant", "stale": "Stale", "compliant": "Compliant", "pending": "Awaiting first report"} %}
+<section class="tiles">
+  {% for key in ["noncompliant", "stale", "compliant", "pending"] %}
+  {% set count = summary.counts[key] %}
+  <a class="tile tile-{{ key }}{% if state_filter == key %} active{% endif %}" href="?state={{ key }}">
+    <span class="tile-count">{{ count }}</span>
+    <span class="tile-label">{{ labels[key] }}</span>
+    <span class="tile-share">{% if summary.total %}{{ (100 * count / summary.total)|round|int }}% of {{ summary.total }}{% else %}no devices{% endif %}</span>
+  </a>
+  {% endfor %}
+</section>
+
+<div class="split">
+  <section class="panel devices">
+    <div class="panel-head">
+      <h1>Devices {% if state_filter %}<span class="muted">· {{ labels.get(state_filter, state_filter) }}</span>{% endif %}</h1>
+      <form method="get" class="search">
+        {% if state_filter %}<input type="hidden" name="state" value="{{ state_filter }}">{% endif %}
+        <input type="search" name="q" value="{{ q }}" placeholder="Filter by hostname" aria-label="Filter by hostname">
+        {% if state_filter or q %}<a href="{{ url_for('overview') }}" class="clear">Clear</a>{% endif %}
+      </form>
+    </div>
+    <table>
+      <thead>
+        <tr><th>Device</th><th>Status</th><th>Failing rules</th><th class="num">Last data</th></tr>
+      </thead>
+      <tbody>
+      {% for row in rows %}
+        <tr>
+          <td>
+            <a class="host" href="{{ url_for('device_detail', device_id=row.device_id) }}">{{ row.hostname }}</a>
+            <div class="sub">{{ row.os_name or row.os_family }}</div>
+          </td>
+          <td><span class="badge badge-{{ row.state.value }}">{{ labels[row.state.value] }}</span></td>
+          <td>
+            {% for result in row.failing[:3] %}
+              <span class="chip sev-{{ result.severity.value }}" title="{{ result.reason }}">{{ result.title }}</span>
+            {% endfor %}
+            {% if row.failing|length > 3 %}<span class="more">+{{ row.failing|length - 3 }} more</span>{% endif %}
+            {% if not row.failing and row.warning_count %}<span class="muted">{{ row.warning_count }} check(s) could not be verified</span>{% endif %}
+          </td>
+          <td class="num {% if row.state.value == 'stale' %}stale-text{% endif %}">{{ ago(row.last_collected_at, now) }}</td>
+        </tr>
+      {% else %}
+        <tr><td colspan="4" class="empty">No devices match. Create an enrollment code and enroll an agent to get started.</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </section>
+
+  <aside class="panel">
+    <h2>Most common failures</h2>
+    {% if summary.top_failing_rules %}
+    <ol class="toplist">
+      {% for rule_id, title, severity, count in summary.top_failing_rules %}
+      <li>
+        <span class="dot sev-{{ severity.value }}" aria-hidden="true"></span>
+        <span class="toplist-title">{{ title }}<span class="sub">{{ severity.value }} · {{ rule_id }}</span></span>
+        <span class="toplist-count">{{ count }}</span>
+      </li>
+      {% endfor %}
+    </ol>
+    {% else %}
+    <p class="muted">No failing rules across active devices.</p>
+    {% endif %}
+  </aside>
+</div>
+{% endblock %}

@@ -1,0 +1,1 @@
+[{"Name":"WS-ACCT-01\\Administrator","ObjectClass":"User","PrincipalSource":"Local"},{"Name":"CONTOSO\\Domain Admins","ObjectClass":"Group","PrincipalSource":"ActiveDirectory"},{"Name":"AzureAD\\JaneDoe","ObjectClass":"User","PrincipalSource":"AzureAD"}]

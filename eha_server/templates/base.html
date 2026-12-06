@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Fleet{% endblock %} · Endpoint Health</title>
+  <link rel="stylesheet" href="{{ url_for('static', path='style.css') }}">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="{{ url_for('overview') }}">
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M3 5h18v11H3z M8 20h8 M12 16v4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M6 11h3l1.5-3 3 6 1.5-3h3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
+      Endpoint Health
+    </a>
+    <nav>
+      <a href="{{ url_for('overview') }}">Fleet</a>
+      <a href="/api/v1/exports/noncompliance.csv">Export non-compliance CSV</a>
+      <a href="/docs">API</a>
+    </nav>
+  </header>
+  <main>
+    {% block content %}{% endblock %}
+  </main>
+  <footer>Times are UTC. Data is considered stale after {{ stale_hours|int }} hours without a report.</footer>
+</body>
+</html>

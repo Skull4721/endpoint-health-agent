@@ -1,0 +1,26 @@
+[Unit]
+Description=Endpoint health agent (collect and report device health)
+Documentation=https://github.com/Skull4721/endpoint-health-agent
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Root is needed to read the firewall ruleset (nft/ufw) and block-device encryption state.
+User=root
+ExecStart=/opt/endpoint-health-agent/venv/bin/python -m eha_agent run --config /etc/endpoint-health-agent/agent.json
+TimeoutStartSec=300
+Nice=10
+IOSchedulingClass=idle
+
+# Hardening: the agent only reads system state and writes its own queue.
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=yes
+ReadWritePaths=/var/lib/endpoint-health-agent
+StateDirectory=endpoint-health-agent
+StateDirectoryMode=0700
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0077

@@ -1,0 +1,2 @@
+# Agent only (what gets installed on endpoints)
+psutil>=5.9,<8

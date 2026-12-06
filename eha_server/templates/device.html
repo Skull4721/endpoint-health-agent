@@ -1,0 +1,124 @@
+{% extends "base.html" %}
+{% block title %}{{ device.hostname }}{% endblock %}
+{% block content %}
+{% set labels = {"noncompliant": "Non-compliant", "stale": "Stale", "compliant": "Compliant", "pending": "Awaiting first report"} %}
+<a class="back" href="{{ url_for('overview') }}">&larr; Fleet</a>
+<section class="device-head">
+  <div>
+    <h1>{{ device.hostname }} <span class="badge badge-{{ state.value }}">{{ labels[state.value] }}</span>
+      {% if device.revoked_at %}<span class="badge badge-revoked">Revoked</span>{% endif %}</h1>
+    <p class="sub">{{ device.os_name or device.os_family }} · device {{ device.id }}</p>
+  </div>
+  <dl class="facts">
+    <div><dt>Last data</dt><dd class="{% if state.value == 'stale' %}stale-text{% endif %}">{{ ago(device.last_collected_at, now) }}</dd></div>
+    <div><dt>Last check-in</dt><dd>{{ ago(device.last_seen_at, now) }}</dd></div>
+    <div><dt>Enrolled</dt><dd>{{ device.enrolled_at.strftime('%Y-%m-%d') }}</dd></div>
+  </dl>
+</section>
+
+{% if state.value == 'stale' %}
+<div class="notice">This device has not sent a report for more than {{ stale_hours|int }} hours. The results below are from its last report and may be out of date. Check whether it is powered on and connected, and whether the agent's scheduled task / systemd timer is running.</div>
+{% endif %}
+
+{% set failing = results|selectattr('outcome.value', 'equalto', 'fail')|list %}
+{% set unknown = results|selectattr('outcome.value', 'equalto', 'unknown')|list %}
+{% set passing = results|rejectattr('outcome.value', 'in', ['fail', 'unknown'])|list %}
+
+<div class="split">
+  <section>
+    <h2>What needs fixing {% if failing %}<span class="count">{{ failing|length }}</span>{% endif %}</h2>
+    {% for r in failing %}
+    <article class="finding sev-border-{{ r.severity.value }}">
+      <header><span class="chip sev-{{ r.severity.value }}">{{ r.severity.value }}</span> <strong>{{ r.title }}</strong></header>
+      <p class="reason">{{ r.reason }}</p>
+      {% if r.fix %}<details open><summary>How to fix</summary><pre class="fix">{{ r.fix }}</pre></details>{% endif %}
+    </article>
+    {% else %}
+    <p class="ok-box">{% if results %}Nothing to fix: every rule that applies to this device passes.{% else %}No report received yet.{% endif %}</p>
+    {% endfor %}
+
+    {% if unknown %}
+    <h2>Could not verify</h2>
+    {% for r in unknown %}
+    <article class="finding finding-unknown">
+      <header><strong>{{ r.title }}</strong></header>
+      <p class="reason">{{ r.reason }}</p>
+    </article>
+    {% endfor %}
+    {% endif %}
+
+    {% if passing %}
+    <details class="passing">
+      <summary>{{ passing|length }} rule(s) passing or not applicable</summary>
+      <ul>{% for r in passing %}<li><strong>{{ r.title }}</strong> <span class="muted">· {{ r.reason }}</span></li>{% endfor %}</ul>
+    </details>
+    {% endif %}
+  </section>
+
+  <aside>
+    <section class="panel">
+      <h2>History</h2>
+      {% if timeline %}
+      <div class="timeline" role="img" aria-label="Compliance per report, oldest to newest">
+        {% for t in timeline %}<span class="tick {{ 'tick-ok' if t.compliant else 'tick-bad' }}" title="{{ t.at.strftime('%Y-%m-%d %H:%M') }}: {{ 'compliant' if t.compliant else 'non-compliant' }}"></span>{% endfor %}
+      </div>
+      <p class="sub">Compliance per report since {{ history_start.strftime('%Y-%m-%d %H:%M') }}</p>
+      {% for label, chart in charts.items() %}
+      <div class="spark">
+        <div class="spark-head"><span>{{ label }}</span><strong>{% if chart.latest is not none %}{{ '%.1f'|format(chart.latest) }}{% else %}n/a{% endif %}</strong></div>
+        {% if chart.points %}
+        <svg viewBox="0 0 240 48" preserveAspectRatio="none" class="spark-svg" aria-hidden="true"><polyline points="{{ chart.points }}"/></svg>
+        <div class="spark-range sub">min {{ '%.1f'|format(chart.minimum) }} · max {{ '%.1f'|format(chart.maximum) }}</div>
+        {% else %}<div class="sub">no data</div>{% endif %}
+      </div>
+      {% endfor %}
+      {% else %}<p class="muted">No reports yet.</p>{% endif %}
+    </section>
+  </aside>
+</div>
+
+{% if checks %}
+<h2>Inventory (latest report)</h2>
+<div class="inventory">
+  {% set disks = (checks.get('disks') or {}).get('data') %}
+  <section class="panel">
+    <h3>Disks</h3>
+    {% if disks %}
+    <table class="compact"><thead><tr><th>Volume</th><th class="num">Free</th><th class="num">Size</th></tr></thead><tbody>
+      {% for v in disks.volumes %}<tr><td>{{ v.mount }}</td><td class="num">{{ v.free_percent }}%<svg class="bar" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="bar-track" width="100" height="6" rx="3"/><rect class="bar-fill{{ ' bar-low' if v.free_percent < 15 else '' }}" width="{{ v.free_percent }}" height="6" rx="3"/></svg></td><td class="num">{{ v.total_gb }} GB</td></tr>{% endfor %}
+    </tbody></table>
+    {% else %}<p class="muted">{{ (checks.get('disks') or {}).get('error') or 'not reported' }}</p>{% endif %}
+  </section>
+
+  <section class="panel">
+    <h3>Security</h3>
+    {% set fw = (checks.get('firewall') or {}).get('data') %}
+    {% set av = (checks.get('antivirus') or {}).get('data') %}
+    {% set enc = (checks.get('encryption') or {}).get('data') %}
+    <dl class="kv">
+      <dt>Firewall</dt><dd>{% if fw %}{% for name, on in fw.profiles.items() %}<span class="pill {{ 'pill-ok' if on else 'pill-bad' }}">{{ name }} {{ 'on' if on else 'off' }}</span>{% endfor %}{% else %}<span class="muted">{{ (checks.get('firewall') or {}).get('error') }}</span>{% endif %}</dd>
+      <dt>Antivirus</dt><dd>{% if av %}{{ av.product or 'none found' }}{% if av.product %} · {{ 'active' if av.enabled else 'inactive' }}{% if av.signature_updated_at %} · signatures {{ av.signature_updated_at[:10] }}{% endif %}{% endif %}{% else %}<span class="muted">{{ (checks.get('antivirus') or {}).get('error') }}</span>{% endif %}</dd>
+      <dt>Encryption</dt><dd>{% if enc %}{% for v in enc.volumes %}<span class="pill {{ 'pill-ok' if v.encrypted else 'pill-bad' }}">{{ v.mount }} {{ v.protection or ('encrypted' if v.encrypted else 'not encrypted') }}</span>{% endfor %}{% else %}<span class="muted">{{ (checks.get('encryption') or {}).get('error') }}</span>{% endif %}</dd>
+      {% set patches = (checks.get('patches') or {}).get('data') %}
+      <dt>Last update</dt><dd>{% if patches and patches.last_installed_at %}{{ patches.last_installed_at[:10] }}{% if patches.last_update_id %} ({{ patches.last_update_id }}){% endif %}{% else %}<span class="muted">{{ (checks.get('patches') or {}).get('error') or 'unknown' }}</span>{% endif %}</dd>
+      {% set reboot = (checks.get('pending_reboot') or {}).get('data') %}
+      <dt>Reboot pending</dt><dd>{% if reboot %}{{ 'yes (' ~ reboot.reasons|join(', ') ~ ')' if reboot.pending else 'no' }}{% else %}<span class="muted">unknown</span>{% endif %}</dd>
+    </dl>
+  </section>
+
+  <section class="panel">
+    <h3>Accounts &amp; system</h3>
+    {% set admins = (checks.get('local_admins') or {}).get('data') %}
+    {% set users = (checks.get('logged_in_users') or {}).get('data') %}
+    {% set up = (checks.get('uptime') or {}).get('data') %}
+    {% set osd = (checks.get('os') or {}).get('data') %}
+    <dl class="kv">
+      <dt>Local admins</dt><dd>{% if admins %}{% for m in admins.members %}<code>{{ m.name }}</code>{% if not loop.last %}, {% endif %}{% endfor %}{% else %}<span class="muted">{{ (checks.get('local_admins') or {}).get('error') }}</span>{% endif %}</dd>
+      <dt>Logged in</dt><dd>{% if users and users.users %}{{ users.users|join(', ') }}{% else %}<span class="muted">nobody</span>{% endif %}</dd>
+      <dt>OS build</dt><dd>{% if osd %}{{ osd.name }}{% if osd.version %} {{ osd.version }}{% endif %}{% if osd.build %} · build {{ osd.build }}{% endif %}{% endif %}</dd>
+      <dt>Uptime</dt><dd>{% if up %}{{ '%.1f'|format(up.uptime_days) }} days{% endif %}</dd>
+    </dl>
+  </section>
+</div>
+{% endif %}
+{% endblock %}
