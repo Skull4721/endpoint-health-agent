@@ -1,5 +1,7 @@
 # Endpoint Health Agent
 
+[![CI](https://github.com/Skull4721/endpoint-health-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/Skull4721/endpoint-health-agent/actions/workflows/ci.yml)
+
 A small device-monitoring system for an IT team that does not have Intune or an RMM tool.
 An agent on each Windows or Linux computer reports health and security posture to a central
 server. The server checks every report against a YAML compliance policy and shows the help desk
@@ -273,6 +275,26 @@ CI (GitHub Actions) runs lint, ShellCheck, the full suite on SQLite and PostgreS
 run on the Ubuntu runner validated against the server schema. A Windows job runs the agent tests,
 parses the PowerShell scripts, runs PSScriptAnalyzer and does a real agent run on the Windows runner.
 
+## Tech stack
+
+| Area | Tools |
+|---|---|
+| Language | Python 3.11+, PowerShell |
+| Agent | psutil (cross-platform Linux and Windows collectors) |
+| Server | FastAPI, Uvicorn, Pydantic |
+| Database | SQLAlchemy 2 with SQLite or PostgreSQL |
+| Dashboard | Jinja2 templates |
+| Policy | YAML compliance rules |
+| Quality | pytest, Ruff, PSScriptAnalyzer |
+| CI | GitHub Actions on Linux and Windows |
+
+## What CI checks
+
+Every push and pull request runs [GitHub Actions](.github/workflows/ci.yml):
+
+- **Lint + tests (Linux, SQLite and PostgreSQL)**: Ruff lint; Ruff format check; ShellCheck install script; Tests on SQLite (with coverage); Tests on PostgreSQL; Real agent run on the runner, validated against the server schema
+- **Agent tests + PowerShell checks (Windows)**: Agent tests; Parse install scripts; PSScriptAnalyzer; Real agent run on the runner (smoke test)
+
 ## Design decisions and trade-offs
 
 - **Pure parsers, thin collectors.** Each `parse_*` function takes command output and returns data,
@@ -300,9 +322,9 @@ parses the PowerShell scripts, runs PSScriptAnalyzer and does a real agent run o
 
 ## Limitations
 
-- The PowerShell install scripts and the Windows collectors were not run on Windows while building
-  this. They are tested against recorded output, and the CI Windows job parses and lints the scripts
-  and runs the agent on a hosted runner, but they have not been used on a real fleet.
+- The PowerShell install scripts and the Windows collectors have not been used on a real fleet. They
+  are tested against recorded output, and the CI Windows job (passing) runs the agent tests on a
+  hosted Windows runner and parses and lints the install scripts.
 - `Get-HotFix` only lists updates installed through Component Based Servicing. Some cumulative
   updates installed by other paths do not appear, so the patch date can look older than it is.
 - Windows Home has no BitLocker cmdlets, so encryption shows as "could not verify". Device
