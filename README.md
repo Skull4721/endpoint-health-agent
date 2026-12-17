@@ -9,12 +9,9 @@ which devices need attention, why, and how to fix them.
 
 ![Fleet overview](docs/overview.png)
 
-## The problem
+## Monitoring scope
 
-Small offices (a clinic, a shop, a ten-person firm) usually find out that a laptop has a full disk,
-antivirus signatures from last month or BitLocker suspended when something has already gone wrong.
-The checks are simple, but nobody runs them on every machine every day. This project runs them
-automatically and turns the results into a to-do list a help desk tech can work through.
+The agent collects endpoint health and security information that can be difficult to track manually, including disk usage, antivirus status, encryption and update history. The server evaluates these reports against a configurable policy.
 
 ## Features
 
@@ -117,7 +114,7 @@ install/linux/             systemd service + timer, install.sh
 tests/fixtures/            recorded Windows (JSON) and Linux (text) command output
 ```
 
-## Run the demo (under 5 minutes)
+## Run the demo
 
 You need Python 3.11 or newer.
 
@@ -147,7 +144,7 @@ Open http://127.0.0.1:8112/ and log in as `admin` / `demo-only-password`. That p
 only for the local demo; the real server refuses admin access until you set `ADMIN_PASSWORD`.
 
 `demo` creates a fresh `demo.db` (SQLite), starts the server, enrolls 25 simulated devices through
-the API and sends about 500 reports (509 in my run). The simulated fleet comes out as 13 non-compliant,
+the API and sends about 500 reports (509 in the recorded demo). The simulated fleet comes out as 13 non-compliant,
 3 stale and 9 compliant. The screenshots also include one real agent (the `vm` device) enrolled as
 shown below, which is why they show 14 non-compliant.
 
@@ -168,8 +165,7 @@ Run `python -m eha_agent collect --pretty` to print a report without sending any
 
 ## Real agent run on a Linux machine
 
-This is the agent running on the Ubuntu 24.04 sandbox I built the project in (output trimmed to the
-interesting checks and reformatted to one line per check; log timestamps removed). It is a container-like VM, so it has no firewall rules, no LUKS, no apt
+The following output is from an Ubuntu 24.04 test environment. Output has been shortened and timestamps removed. It is a container-like VM, so it has no firewall rules, no LUKS, no apt
 upgrade history and an extra sudo user.
 
 ```text
@@ -252,7 +248,7 @@ pytest --cov                     # SQLite
 TEST_DATABASE_URL=postgresql+psycopg://user:pass@localhost:5432/endpoint_health_test pytest
 ```
 
-255 tests, 98% line coverage, about 10 seconds on my machine. Both SQLite and PostgreSQL 16 pass.
+255 tests, 98% line coverage, about 10 seconds in the recorded test environment. Both SQLite and PostgreSQL 16 pass.
 They cover:
 
 - **Every collector parser** with recorded output from both OSes in `tests/fixtures/`, including
@@ -339,7 +335,7 @@ Every push and pull request runs [GitHub Actions](.github/workflows/ci.yml):
 - No report retention or pruning; history grows until you clean it up.
 - macOS is not supported.
 
-## Ideas for later
+## Roadmap
 
 - Alembic migrations and a retention job (keep 90 days of history, daily rollups after that).
 - SSO login (Entra ID / Google) for the dashboard, with per-tech accounts and an audit log.
