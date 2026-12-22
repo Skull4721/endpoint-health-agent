@@ -4,16 +4,17 @@ version = "0.1.0"
 description = "Lightweight endpoint health and compliance monitoring: cross-platform agent + FastAPI server"
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
-dependencies = ["psutil>=5.9,<8"]
+license = "MIT"
+dependencies = ["psutil==7.2.2"]
 
 [project.optional-dependencies]
 server = [
-  "fastapi>=0.115,<1",
+  "fastapi>=0.168.4,<1",
+  "starlette>=1.11.2,<2",
   "uvicorn[standard]>=0.30,<1",
   "sqlalchemy>=2.0,<3",
   "psycopg[binary]>=3.2,<4",
-  "jinja2>=3.1,<4",
+  "jinja2>=3.1.6,<4",
   "pyyaml>=6,<7",
   "pydantic>=2.7,<3",
   "httpx>=0.27,<1",
@@ -24,14 +25,19 @@ eha-agent = "eha_agent.cli:main"
 eha-server = "eha_server.cli:main"
 
 [build-system]
-requires = ["setuptools>=69"]
+requires = ["setuptools==84.2.1"]
 build-backend = "setuptools.build_meta"
 
-[tool.setuptools.packages.find]
-include = ["eha_agent*", "eha_server*"]
+[tool.setuptools]
+packages = [
+    "eha_agent", "eha_agent.collectors",
+    "eha_server", "eha_server.defaults", "eha_server.templates", "eha_server.static",
+]
+package-dir = {"eha_server.defaults" = "config"}
 
 [tool.setuptools.package-data]
 eha_server = ["templates/*.html", "static/*"]
+"eha_server.defaults" = ["policy.yaml"]
 
 [tool.ruff]
 line-length = 120

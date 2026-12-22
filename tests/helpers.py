@@ -11,11 +11,12 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
+from sqlalchemy.engine import make_url
+from sqlalchemy.schema import CreateSchema, DropSchema
 
 from eha_agent.collectors.base import CollectContext
 from eha_agent.commands import CollectorError, CommandResult
 from eha_server.app import create_app
-from eha_server.models import Base
 from eha_server.settings import Settings
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -114,7 +115,7 @@ def windows_runner(**overrides: CommandResult | Exception) -> FakeRunner:
         "Get-HotFix": ps("windows/hotfix_list.json"),
         "Get-NetFirewallProfile": ps("windows/firewall_all_on_ps51.json"),
         "Get-MpComputerStatus": ps("windows/defender_ok.json"),
-        "SecurityCenter2": ps("windows/securitycenter_sentinelone.json"),
+        "IWSCProductList": ps("windows/securitycenter_sentinelone.json"),
         "Get-BitLockerVolume": ps("windows/bitlocker_on.json"),
         "Get-LocalGroupMember": ps("windows/local_admins.json"),
         "ADSI": ps("windows/local_admins_adsi.json"),
@@ -137,15 +138,34 @@ class MutableClock:
         self.current += timedelta(**kwargs)
 
 
+def _test_postgres_url(value: str) -> str:
+    url = make_url(value)
+    if url.drivername != "postgresql+psycopg" or not (url.database or "").endswith("_test") or url.query:
+        raise ValueError("TEST_DATABASE_URL must use postgresql+psycopg, a dedicated *_test DB and no options")
+    return value
+
+
 @pytest.fixture
-def db_url(tmp_path: Path) -> str:
-    url = os.environ.get("TEST_DATABASE_URL")
-    if url:
-        engine = create_engine(url)
-        Base.metadata.drop_all(engine)
+def db_url(tmp_path: Path):
+    value = os.environ.get("TEST_DATABASE_URL")
+    if not value:
+        yield f"sqlite:///{tmp_path / 'test.db'}"
+        return
+    url = make_url(_test_postgres_url(value))
+    schema = "eha_test_" + uuid.uuid4().hex
+    engine = create_engine(url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(CreateSchema(schema))
+        try:
+            # Only this new schema is visible. Never drop pre-existing application tables.
+            isolated = url.update_query_dict({"options": f"-csearch_path={schema}"})
+            yield isolated.render_as_string(hide_password=False)
+        finally:
+            with engine.begin() as connection:
+                connection.execute(DropSchema(schema, cascade=True))
+    finally:
         engine.dispose()
-        return url
-    return f"sqlite:///{tmp_path / 'test.db'}"
 
 
 @pytest.fixture
@@ -182,7 +202,9 @@ def make_client(clock: MutableClock):
 
 
 def enroll(client: TestClient, hostname: str = "WS-ACCT-01", os_family: str = "windows") -> tuple[str, str]:
-    code = client.post("/api/v1/admin/enrollment-codes", auth=ADMIN, json={"label": hostname})
+    code = client.post(
+        "/api/v1/admin/enrollment-codes", auth=ADMIN, headers={"X-EHA-Admin": "1"}, json={"label": hostname}
+    )
     assert code.status_code == 201, code.text
     response = client.post(
         "/api/v1/enroll",

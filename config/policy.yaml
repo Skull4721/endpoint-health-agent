@@ -20,6 +20,7 @@ rules:
     title: Host firewall is on
     type: firewall_enabled
     severity: critical
+    on_unknown: fail
     fix:
       windows: |
         Open "Windows Security > Firewall & network protection" and turn on every profile
@@ -35,6 +36,7 @@ rules:
     title: Antivirus is installed and running
     type: av_enabled
     severity: critical
+    on_unknown: fail
     applies_to: [windows]
     params:
       require_realtime: true
@@ -63,7 +65,7 @@ rules:
         "journalctl -u clamav-freshclam" for download or mirror errors.
 
   - id: patched-30-days
-    title: Operating system updates installed within the last 30 days
+    title: Hotfix or package upgrade recorded within 30 days
     type: patch_age
     severity: high
     params:
@@ -114,23 +116,25 @@ rules:
   - id: local-admins-windows
     title: Only approved accounts are local administrators
     type: local_admins
+    on_unknown: fail
     severity: high
     applies_to: [windows]
     params:
       allowed:
         - "{hostname}\\Administrator"
         - "{hostname}\\ITAdmin"
-        - "*\\Domain Admins"
-        - "*\\IT Helpdesk Admins"
+        - "CONTOSO\\Domain Admins"
+        - "CONTOSO\\IT Helpdesk Admins"
     fix: |
       Confirm with the user's manager whether the extra account needs admin rights. If not,
       remove it: "Remove-LocalGroupMember -SID S-1-5-32-544 -Member 'DOMAIN\user'".
-      An entry that looks like S-1-5-21-... is a deleted account: it is safe to remove.
+      Resolve unrecognized SIDs against the directory before changing group membership.
       If someone needs admin rights for one app, consider a per-app elevation rule instead.
 
   - id: local-admins-linux
     title: Only approved accounts have root or sudo
     type: local_admins
+    on_unknown: fail
     severity: high
     applies_to: [linux]
     params:

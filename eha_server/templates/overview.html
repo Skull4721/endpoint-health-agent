@@ -49,6 +49,13 @@
       {% endfor %}
       </tbody>
     </table>
+    {% if page > 1 or more %}
+    <nav aria-label="Device pages">
+      {% if page > 1 %}<a href="?page={{ page-1 }}&amp;state={{ (state_filter or '')|urlencode }}&amp;q={{ q|urlencode }}">Previous</a>{% endif %}
+      Page {{ page }}
+      {% if more %}<a href="?page={{ page+1 }}&amp;state={{ (state_filter or '')|urlencode }}&amp;q={{ q|urlencode }}">Next</a>{% endif %}
+    </nav>
+    {% endif %}
   </section>
 
   <aside class="panel">

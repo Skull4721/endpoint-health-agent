@@ -120,16 +120,21 @@ def collect_patches(ctx: CollectContext) -> CheckData:
 
 # --------------------------------------------------------------------- firewall
 
-FIREWALL_SCRIPT = "@(Get-NetFirewallProfile | Select-Object Name, Enabled) | ConvertTo-Json -Compress"
+FIREWALL_SCRIPT = (
+    "@(Get-NetFirewallProfile -PolicyStore ActiveStore | Select-Object Name, Enabled) | ConvertTo-Json -Compress"
+)
 
 
 def parse_firewall(raw: Any) -> CheckData:
     profiles: dict[str, bool] = {}
     for entry in as_list(raw):
-        enabled = to_bool(entry.get("Enabled"))
+        value = entry.get("Enabled")
+        if isinstance(value, int | float) and value not in (0, 1):
+            raise CollectorError("unexpected boolean for firewall profile")
+        enabled = to_bool(value)
         profiles[str(entry.get("Name"))] = bool(enabled)
-    if not profiles:
-        raise CollectorError("Get-NetFirewallProfile returned no profiles")
+    if not {"Domain", "Private", "Public"}.issubset(profiles):
+        raise CollectorError("Get-NetFirewallProfile did not return all three profiles")
     return {
         # A laptop moves between networks, so every profile has to be on.
         "enabled": all(profiles.values()),
@@ -152,8 +157,14 @@ Get-MpComputerStatus | Select-Object AMServiceEnabled, AntivirusEnabled, RealTim
 """
 
 SECURITY_CENTER_SCRIPT = r"""
-@(Get-CimInstance -Namespace 'root/SecurityCenter2' -ClassName AntivirusProduct |
-  Select-Object displayName, productState) | ConvertTo-Json -Compress
+# IWSCProductList, WSC_SECURITY_PROVIDER_ANTIVIRUS
+$type = [Type]::GetTypeFromCLSID([Guid]'17072F7B-9ABE-4A74-A261-1EB76B55107A')
+$list = [Activator]::CreateInstance($type)
+[void]$list.Initialize(4)
+@(for ($i=0; $i -lt $list.Count; $i++) {
+    $item = $list.Item($i)
+    [PSCustomObject]@{name=$item.ProductName; state=$item.ProductState; signatures=$item.SignatureStatus}
+}) | ConvertTo-Json -Compress
 """
 
 
@@ -177,37 +188,24 @@ def parse_defender(raw: Any, now: datetime) -> CheckData:
     }
 
 
-def decode_product_state(state: int) -> tuple[bool, bool]:
-    """Decode SecurityCenter2 productState into (enabled, signatures_up_to_date).
-
-    The value is three bytes: provider type, scanner state (0x10 = on) and
-    signature state (0x00 = up to date, 0x10 = out of date). Microsoft does not
-    document it officially, but every RMM tool reads it this way.
-    """
-    scanner = (state >> 8) & 0xFF
-    signatures = state & 0xFF
-    return scanner & 0x10 == 0x10, signatures & 0x10 == 0
-
-
 def parse_security_center(raw: Any) -> list[CheckData]:
+    """Interpret documented WSC_SECURITY_PRODUCT_STATE and WSC_SECURITY_SIGNATURE_STATUS values."""
     products = []
     for entry in as_list(raw):
-        try:
-            state = int(entry.get("productState"))
-        except (TypeError, ValueError):
+        if not isinstance(entry, dict) or not entry.get("name"):
             continue
-        enabled, up_to_date = decode_product_state(state)
+        state, signatures = entry.get("state"), entry.get("signatures")
+        if type(state) is not int or state not in {0, 1, 2, 3}:
+            continue
+        up_to_date = signatures == 1 if type(signatures) is int and signatures in (0, 1) else None
         products.append(
             {
-                "product": str(entry.get("displayName") or "unknown"),
-                "enabled": enabled,
-                "realtime_enabled": enabled,
-                "running_mode": None,
-                "signature_version": None,
-                "signature_updated_at": None,
-                "signature_age_days": None,
+                "product": str(entry["name"]),
+                "enabled": state == 0,
+                # Windows product state does not independently verify real-time protection.
+                "realtime_enabled": None,
                 "signature_up_to_date": up_to_date,
-                "source": "SecurityCenter2",
+                "source": "IWSCProductList",
             }
         )
     return products
@@ -242,7 +240,7 @@ def collect_antivirus(ctx: CollectContext) -> CheckData:
     if defender and defender["enabled"]:
         return defender
     try:
-        # SecurityCenter2 exists only on client editions; servers raise "Invalid namespace".
+        # Security Center may be unavailable on Windows Server.
         third_party = parse_security_center(run_powershell_json(ctx.runner, SECURITY_CENTER_SCRIPT))
     except CollectorError:
         third_party = []
@@ -299,7 +297,7 @@ def parse_bitlocker(raw: Any) -> CheckData:
                 "is_system": volume_type == "OperatingSystem",
                 # "Suspended" protection (common after BIOS updates) leaves the key in
                 # the clear on disk, so only protection "On" counts as encrypted.
-                "encrypted": protection == "On",
+                "encrypted": protection == "On" and status == "FullyEncrypted",
                 "protection": protection,
                 "status": status,
                 "percent": entry.get("EncryptionPercentage"),

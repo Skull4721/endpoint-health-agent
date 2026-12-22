@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import json
 import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -10,7 +11,7 @@ from datetime import datetime, tzinfo
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from ..commands import CollectorError, Runner
+from ..commands import MAX_OUTPUT, CollectorError, Runner
 
 log = logging.getLogger(__name__)
 
@@ -43,16 +44,36 @@ class CollectContext:
     def read_text(self, absolute: str) -> str:
         path = self.path(absolute)
         try:
-            if path.suffix == ".gz":
-                with gzip.open(path, "rt", encoding="utf-8", errors="replace") as handle:
-                    return handle.read()
-            return path.read_text(encoding="utf-8", errors="replace")
+            with gzip.open(path, "rb") if path.suffix == ".gz" else path.open("rb") as handle:
+                raw = handle.read(MAX_OUTPUT + 1)
+            if len(raw) > MAX_OUTPUT:
+                raise CollectorError(f"{absolute} exceeds {MAX_OUTPUT} bytes")
+            return raw.decode("utf-8", errors="replace")
         except FileNotFoundError as exc:
             raise CollectorError(f"file not found: {absolute}") from exc
         except PermissionError as exc:
             raise CollectorError(f"permission denied reading {absolute}") from exc
         except OSError as exc:
             raise CollectorError(f"could not read {absolute}: {exc}") from exc
+
+
+_LIMITS = {"volumes": 64, "members": 500, "users": 200, "packages": 500, "reasons": 20, "profiles": 16, "signals": 16}
+
+
+def _bounded(value: Any, check: str, field_name: str = "") -> None:
+    if isinstance(value, (list, dict)) and len(value) > _LIMITS.get(field_name, 500):
+        raise CollectorError(f"{field_name} exceeds inventory limit of {_LIMITS.get(field_name, 500)}")
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _bounded(key, check)
+            _bounded(item, check, key)
+    elif isinstance(value, list):
+        for item in value:
+            _bounded(item, check)
+    elif isinstance(value, str):
+        limit = 256 if (check, field_name) in {("disks", "mount"), ("local_admins", "name")} else 200
+        if len(value) > limit or "\x00" in value or (limit == 256 and not value):
+            raise CollectorError(f"{field_name or check} exceeds text limits")
 
 
 def run_checks(checks: Mapping[str, Collector], ctx: CollectContext) -> dict[str, dict[str, Any]]:
@@ -62,16 +83,23 @@ def run_checks(checks: Mapping[str, Collector], ctx: CollectContext) -> dict[str
     ``{"status": "unknown", "data": None, "error": "<why>"}``.
     """
     results: dict[str, dict[str, Any]] = {}
+    # Reserve space for the envelope and the worst case of escaped error strings.
+    remaining = 256 * 1024 - 4096 - 6200 * len(checks)
     for name, collector in checks.items():
         try:
             data = collector(ctx)
+            _bounded(data, name)
+            size = len(json.dumps(data, ensure_ascii=True, allow_nan=False, separators=(",", ":")))
+            if size > min(remaining, 96 * 1024):
+                raise CollectorError(f"{name} exceeds report size budget")
+            remaining -= size
             results[name] = {"status": "ok", "data": data, "error": None}
         except CollectorError as exc:
-            results[name] = {"status": "unknown", "data": None, "error": str(exc)[:500]}
+            results[name] = {"status": "unknown", "data": None, "error": str(exc).replace("\x00", "?")[:500]}
         except Exception as exc:
             log.exception("collector %s crashed", name)
             message = f"collector error: {type(exc).__name__}: {exc}"
-            results[name] = {"status": "unknown", "data": None, "error": message[:500]}
+            results[name] = {"status": "unknown", "data": None, "error": message.replace("\x00", "?")[:500]}
     return results
 
 

@@ -24,7 +24,7 @@ The agent collects endpoint health and security information that can be difficul
 | Pending reboot | CBS / Windows Update registry keys | `/var/run/reboot-required`, `needs-restarting -r` |
 | Last patch date | `Get-HotFix` | apt history (incl. rotated `.gz`), `dnf history` (dnf4 + dnf5) |
 | Firewall | `Get-NetFirewallProfile` (every profile must be on) | ufw, firewalld, nftables input chains |
-| Antivirus + signature age | `Get-MpComputerStatus`, falls back to SecurityCenter2 for third-party AV | ClamAV database age |
+| Antivirus + signature age | `Get-MpComputerStatus`, falls back to IWSCProductList for third-party AV | ClamAV database age |
 | Disk encryption | `Get-BitLockerVolume` (suspended counts as off) | `lsblk` tree, LUKS and LVM-on-LUKS |
 | Local administrators | `Get-LocalGroupMember -SID S-1-5-32-544`, ADSI fallback | UID 0 accounts, sudo/wheel/admin groups |
 | Logged-in users | psutil | psutil |
@@ -39,6 +39,9 @@ The agent collects endpoint health and security information that can be difficul
 - If the server is unreachable, reports wait in an on-disk queue (atomic writes, bounded size,
   oldest dropped first). Sends are retried a few times with jittered backoff, and later scheduled
   runs back off exponentially (15 min doubling to 6 h) while still queueing fresh reports.
+- Each enrollment uses a new subdirectory under the queue root. Securely archive or
+  retire old queues according to your retention policy. A permanent report rejection
+  returns exit code 4. Configure the final HTTPS URL directly, as redirects are refused.
 - Install helpers: a PowerShell script that registers a Task Scheduler task running as SYSTEM, and
   a systemd service + timer.
 
@@ -141,21 +144,24 @@ python -m eha_server demo
 ```
 
 Open http://127.0.0.1:8112/ and log in as `admin` / `demo-only-password`. That password exists
-only for the local demo; the real server refuses admin access until you set `ADMIN_PASSWORD`.
+only for the local demo; the real server refuses admin access until you configure credentials.
 
-`demo` creates a fresh `demo.db` (SQLite), starts the server, enrolls 25 simulated devices through
+`demo` ignores production settings and requires a new database path. For later runs use
+`python -m eha_server demo --db demo-2.db` with a fresh filename. Use synthetic data only.
+
+The demo creates a fresh `demo.db` (SQLite), starts the server, enrolls 25 simulated devices through
 the API and sends about 500 reports (509 in the recorded demo). The simulated fleet comes out as 13 non-compliant,
 3 stale and 9 compliant. The screenshots also include one real agent (the `vm` device) enrolled as
 shown below, which is why they show 14 non-compliant.
 
-To point a real agent at the demo server, open a second terminal (same venv):
+To try an agent on a disposable test machine, open a second terminal (same venv). Keep sensitive data out of the demo.
 
 ```bash
 # create a one-time enrollment code
-curl -u admin:demo-only-password -H "Content-Type: application/json" -d "{}" \
+curl -u admin:demo-only-password -H "X-EHA-Admin: 1" -H "Content-Type: application/json" -d "{}" \
      http://127.0.0.1:8112/api/v1/admin/enrollment-codes
 
-python -m eha_agent enroll --server http://127.0.0.1:8112 --code <CODE> \
+python -m eha_agent enroll --server http://127.0.0.1:8112 \
        --config ./agent.json --queue-dir ./queue
 python -m eha_agent run --config ./agent.json
 ```
@@ -206,24 +212,29 @@ How the dashboard shows it:
 
 ## Production setup
 
-1. **Server.** Copy `.env.example` to `.env`, set `ADMIN_PASSWORD` and point `DATABASE_URL` at
-   PostgreSQL, then `pip install -r requirements.txt` and `python -m eha_server serve --host 127.0.0.1 --port 8112`.
-   Put it behind a reverse proxy that terminates TLS (Caddy, nginx or IIS). The agent requires HTTPS
-   for anything that is not localhost.
-2. **Enrollment code.** `python -m eha_server create-code --label "Front desk PC"` (or the admin API).
-3. **Windows endpoint** (elevated PowerShell, Python 3.11+ installed for all users):
+Read [the operations guide](docs/operations.md) before upgrading. Back up the database, upgrade the server first and test on a disposable host. Review local administrator groups in the policy. Use dedicated accounts and keep the dashboard behind a managed VPN.
+
+1. Copy `.env.example` to `.env`, point `DATABASE_URL` at PostgreSQL and configure `ADMIN_USERS_FILE` as described in the guide. Install with `python -m pip install -r requirements.txt`. Run `python -m eha_server init-db` and `python -m eha_server serve --host 127.0.0.1 --port 8112` behind a TLS proxy.
+2. Build on a trusted workstation from reviewed source with `python -m pip wheel --no-deps . -w dist`. Record the approved wheel's SHA-256 using `Get-FileHash` or `sha256sum` and distribute the digest separately. Stage the installers, `requirements-agent.lock` and wheel in an administrator-controlled release directory. Linux requires root ownership through all parent directories. Use a new installation directory. For upgrades, stop the old scheduler, preserve queued reports and credentials securely, and remove the old virtual environment before installing.
+3. Generate a one-time code with `python -m eha_server create-code --label "Front desk PC"` in a private terminal. Use the hidden enrollment prompt. The old `--code` and `-EnrollmentCode` arguments were removed. Automation can use `--code-stdin` or `-CodeStdin` with protected standard input.
+4. On Windows, use elevated PowerShell with a trusted all-users Python 3.11+ installation. Set `$approvedDigest` to the separately verified digest and adjust the interpreter path if needed.
+
    ```powershell
-   .\install\windows\Install-HealthAgent.ps1 -ServerUrl https://health.example.internal -EnrollmentCode ABCD-EFGH-JKLM-NPQR
+   .\install\windows\Install-HealthAgent.ps1 -ServerUrl https://health.example.internal `
+     -PythonExe 'C:\Program Files\Python312\python.exe' `
+     -Wheel .\dist\endpoint_health_agent-0.1.0-py3-none-any.whl -Sha256 $approvedDigest
    ```
-   It installs the agent in a venv under Program Files, removes inherited permissions from
-   `C:\ProgramData\EndpointHealthAgent` (where the token lives) so only SYSTEM and Administrators can
-   read it, enrolls, and registers a SYSTEM task that runs at startup and every 15 minutes.
-   Supports `-WhatIf`.
-4. **Linux endpoint:**
+
+   The installer creates private folders, enrolls and registers a SYSTEM task every 15 minutes. Use `-WhatIf` for a preview or `-StageOnly` to verify installation without enrolling or scheduling. Review existing folders with unexpected permissions. Uninstall with `.\install\windows\Uninstall-HealthAgent.ps1` and add `-RemoveData` only if the token and local queue should also be discarded.
+
+5. On Linux, set `APPROVED_DIGEST` from the trusted release record. The timer runs every 15 minutes.
+
    ```bash
-   sudo ./install/linux/install.sh --server https://health.example.internal --code ABCD-EFGH-JKLM-NPQR
+   sudo ./install/linux/install.sh --server https://health.example.internal \
+     --wheel dist/endpoint_health_agent-0.1.0-py3-none-any.whl --sha256 "$APPROVED_DIGEST"
    ```
-5. **Retire a device:** `python -m eha_server revoke <device-id>`.
+
+6. Retire old device identities with `python -m eha_server revoke <device-id>`.
 
 ## API
 
@@ -233,10 +244,12 @@ How the dashboard shows it:
 | POST | `/api/v1/reports` | `Authorization: Bearer <device token>` | submit a report (202, 401, 409 duplicate, 413, 422) |
 | POST | `/api/v1/admin/enrollment-codes` | HTTP Basic (admin) | create a code |
 | POST | `/api/v1/admin/devices/{id}/revoke` | admin | revoke a device token |
-| GET | `/api/v1/devices` | admin | fleet state as JSON |
+| GET | `/api/v1/devices` | admin | JSON, limit 1–500 (default 100), offset 0+, X-Total-Count |
 | GET | `/api/v1/exports/noncompliance.csv` | admin | non-compliance report |
 | GET | `/` and `/devices/{id}` | admin | dashboard |
 
+All admin POSTs require the header `X-EHA-Admin: 1` in addition to HTTP Basic.
+Code creation accepts application/json up to 4096 bytes. Leave cross-origin writes disabled.
 Interactive docs at `/docs`.
 
 ## Tests
@@ -245,10 +258,11 @@ Interactive docs at `/docs`.
 pip install -r requirements-dev.txt
 ruff check . && ruff format --check .
 pytest --cov                     # SQLite
+# Use a dedicated *_test database. The test role needs CREATE SCHEMA.
 TEST_DATABASE_URL=postgresql+psycopg://user:pass@localhost:5432/endpoint_health_test pytest
 ```
 
-255 tests, 98% line coverage, about 10 seconds in the recorded test environment. Both SQLite and PostgreSQL 16 pass.
+The test suite exercises SQLite and PostgreSQL 16. The CI coverage floor is 85%.
 They cover:
 
 - **Every collector parser** with recorded output from both OSes in `tests/fixtures/`, including
@@ -261,14 +275,14 @@ They cover:
 - **Enrollment and auth:** wrong, expired, reused and lower-case codes; missing, wrong and revoked
   tokens; replayed reports (same device and a different device); only hashes stored.
 - **Offline queue and retry:** queue bound, corrupt files, in-run retry, persisted backoff growth
-  and reset, 409 treated as delivered, 422 dropped, 401 stops.
+  and reset, verified duplicate acknowledgments, 422 dropped, 401 stops.
 - **Ingest validation:** schema violations, size limit with and without `Content-Length`, clock
   skew, report age, OS mismatch, out-of-order queued reports.
 - **Round trip:** a report built by the real Windows collectors (from fixtures) goes through the
   real sender into the server and is evaluated.
 
 CI (GitHub Actions) runs lint, ShellCheck, the full suite on SQLite and PostgreSQL, and a real agent
-run on the Ubuntu runner validated against the server schema. A Windows job runs the agent tests,
+run on the Ubuntu runner validated against the server schema. A Windows job runs the full suite, checks a staged installation and removal,
 parses the PowerShell scripts, runs PSScriptAnalyzer and does a real agent run on the Windows runner.
 
 ## Tech stack
@@ -286,10 +300,10 @@ parses the PowerShell scripts, runs PSScriptAnalyzer and does a real agent run o
 
 ## What CI checks
 
-Every push and pull request runs [GitHub Actions](.github/workflows/ci.yml):
+The weekly scheduled run also checks resolved dependencies with pip-audit. Every push and pull request runs [GitHub Actions](.github/workflows/ci.yml):
 
-- **Lint + tests (Linux, SQLite and PostgreSQL)**: Ruff lint; Ruff format check; ShellCheck install script; Tests on SQLite (with coverage); Tests on PostgreSQL; Real agent run on the runner, validated against the server schema
-- **Agent tests + PowerShell checks (Windows)**: Agent tests; Parse install scripts; PSScriptAnalyzer; Real agent run on the runner (smoke test)
+- **Lint + tests (Linux, SQLite and PostgreSQL)**: Ruff, ShellCheck, installed wheel, SQLite coverage, PostgreSQL and schema validation of real Linux data
+- **Agent tests + PowerShell checks (Windows)**: Full suite, script parsing, PSScriptAnalyzer, disposable install and removal, validated live collection
 
 ## Design decisions and trade-offs
 
@@ -301,16 +315,15 @@ Every push and pull request runs [GitHub Actions](.github/workflows/ci.yml):
 - **Agent uses only the standard library plus psutil.** No `requests` or `httpx` on endpoints, so
   there is less to patch and install.
 - **"Unknown" is not "pass".** A check that could not be read is shown as "could not verify". Each
-  rule decides whether that counts as a failure (`on_unknown: fail`) or a warning.
-- **Policy is evaluated when the page loads, not stored.** Editing the YAML applies to the whole
-  fleet straight away, and history is re-evaluated against the policy for the timeline. It is
-  cheap, since each rule is a few dictionary lookups.
+  rule decides whether that counts as a failure (`on_unknown: fail`) or a warning. The default
+  policy fails unverified firewall, Windows antivirus activity and administrator inventory.
+- **Current policy.** Restart after changing YAML. The dashboard caches failure summaries for immutable reports until the next time-dependent transition. History uses the current rules at each report time.
 - **Stale means old data, not old contact.** A device that flushes a week-old queue still has an
   out-of-date picture unless it also sends a fresh report (the agent always does).
 - **SHA-256 for tokens, not bcrypt.** Tokens and codes are random (256 and about 79 bits), so a slow
   hash adds cost without adding security. A slow hash is for passwords people choose.
-- **Duplicate report IDs return 409, and the agent treats 409 as delivered.** That makes retries
-  safe when a response is lost, and it blocks replaying a captured report.
+- **Duplicate acknowledgments.** A 409 only confirms delivery when the device and stored payload
+  match the retry. Other conflicts stay queued for investigation. Update the server before the agent.
 - **Server-rendered dashboard, no JavaScript.** Jinja templates and inline SVG charts, with a strict
   Content-Security-Policy. There is nothing to build, and it is easy to audit.
 - **SQLite or PostgreSQL** through SQLAlchemy. SQLite is enough for one office; CI runs the full
@@ -318,9 +331,7 @@ Every push and pull request runs [GitHub Actions](.github/workflows/ci.yml):
 
 ## Limitations
 
-- The PowerShell install scripts and the Windows collectors have not been used on a real fleet. They
-  are tested against recorded output, and the CI Windows job (passing) runs the agent tests on a
-  hosted Windows runner and parses and lints the install scripts.
+- Hosted and fixture tests cannot cover every fleet configuration. Verify the installer, task, permissions and telemetry on your target Windows images.
 - `Get-HotFix` only lists updates installed through Component Based Servicing. Some cumulative
   updates installed by other paths do not appear, so the patch date can look older than it is.
 - Windows Home has no BitLocker cmdlets, so encryption shows as "could not verify". Device
@@ -328,17 +339,13 @@ Every push and pull request runs [GitHub Actions](.github/workflows/ci.yml):
 - Linux checks: firewall detection covers ufw, firewalld and nftables (not legacy iptables rules
   without nft). Sudo rights given directly in `/etc/sudoers.d` are not checked, only group
   membership and UID 0. ZFS native encryption and eCryptfs are not detected.
-- No rate limiting on the API. Put the server behind a proxy that does it if it faces the internet.
-- Dashboard login is a single shared HTTP Basic account and the dashboard is read-only; revocation
-  and code creation go through the API or CLI.
-- Tables are created with `create_all`; there are no Alembic migrations yet.
-- No report retention or pruning; history grows until you clean it up.
+- Rate limits and score caches are per worker. Deploy edge limits and monitor readiness. Named accounts all have the same privileges.
 - macOS is not supported.
 
 ## Roadmap
 
-- Alembic migrations and a retention job (keep 90 days of history, daily rollups after that).
-- SSO login (Entra ID / Google) for the dashboard, with per-tech accounts and an audit log.
+- Retention rollups for historical trends.
+- Direct SSO integration with per-technician roles.
 - Email or Teams/Slack alerts when a device turns non-compliant or stale.
 - Ticket creation in the help desk system with the rule's fix guidance prefilled.
 - Signed agent releases and self-update, plus an MSI package for Group Policy / Intune deployment.

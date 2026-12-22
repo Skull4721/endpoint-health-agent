@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import sys
 import urllib.error
 from datetime import timedelta
 from pathlib import Path
@@ -86,6 +87,10 @@ class FakeTransport:
         outcome = self.outcomes.pop(0) if len(self.outcomes) > 1 else self.outcomes[0]
         if isinstance(outcome, Exception):
             raise outcome
+        if outcome == 202:
+            return Response(202, {"status": "accepted"})
+        if outcome == 409:
+            return Response(409, {"detail": "report already received"})
         return Response(outcome, {"detail": "x"})
 
 
@@ -212,34 +217,34 @@ class TestTransport:
             def __exit__(self, *exc):
                 return False
 
-        def fake_urlopen(request, timeout, context):
+        def fake_urlopen(self, request, timeout):
             captured["auth"] = request.get_header("Authorization")
             captured["body"] = json.loads(request.data)
             return FakeResponse(b'{"status": "accepted"}')
 
-        monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+        monkeypatch.setattr("urllib.request.OpenerDirector.open", fake_urlopen)
         transport = HttpTransport("https://health.example.com")
         response = transport.post("/api/v1/reports", {"a": 1}, token="tok")
         assert response == Response(202, {"status": "accepted"})
         assert captured == {"auth": "Bearer tok", "body": {"a": 1}}
 
-        def http_error(request, timeout, context):
+        def http_error(self, request, timeout):
             raise urllib.error.HTTPError(request.full_url, 409, "Conflict", {}, io.BytesIO(b"<html>"))
 
-        monkeypatch.setattr("urllib.request.urlopen", http_error)
+        monkeypatch.setattr("urllib.request.OpenerDirector.open", http_error)
         assert transport.post("/x", {}) == Response(409, {"raw": "<html>"})
 
-        def list_body(request, timeout, context):
+        def list_body(self, request, timeout):
             return FakeResponse(b"[1]")
 
-        monkeypatch.setattr("urllib.request.urlopen", list_body)
+        monkeypatch.setattr("urllib.request.OpenerDirector.open", list_body)
         assert transport.post("/x", {}).body == {"value": [1]}
 
     def test_network_error(self, monkeypatch):
-        def refuse(request, timeout, context):
+        def refuse(self, request, timeout):
             raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
 
-        monkeypatch.setattr("urllib.request.urlopen", refuse)
+        monkeypatch.setattr("urllib.request.OpenerDirector.open", refuse)
         with pytest.raises(TransportError, match="Connection refused"):
             HttpTransport("https://health.example.com").post("/x", {})
 
@@ -260,14 +265,14 @@ class TestAgentCli:
                 return Response(201, {"device_id": "dev-1", "device_token": "eha_secret"})
 
         monkeypatch.setattr(cli, "HttpTransport", Enrolling)
+        monkeypatch.setattr(sys, "stdin", io.StringIO(" ABCD-EFGH "))
         config_path = tmp_path / "etc" / "agent.json"
         code = cli.main(
             [
                 "enroll",
                 "--server",
                 "https://h.example",
-                "--code",
-                " ABCD-EFGH ",
+                "--code-stdin",
                 "--config",
                 str(config_path),
                 "--queue-dir",
@@ -296,7 +301,8 @@ class TestAgentCli:
                 return outcome
 
         monkeypatch.setattr(cli, "HttpTransport", Failing)
-        code = cli.main(["enroll", "--server", "https://h.example", "--code", "X", "--config", str(tmp_path / "a")])
+        monkeypatch.setattr(sys, "stdin", io.StringIO("ABCD-EFGH"))
+        code = cli.main(["enroll", "--server", "https://h.example", "--code-stdin", "--config", str(tmp_path / "a")])
         assert code == cli.EXIT_ENROLL_FAILED
         assert message in capsys.readouterr().err
 
@@ -316,7 +322,7 @@ class TestAgentCli:
 
             def post(self, path, payload, token=None):
                 sent.append(payload)
-                return Response(202, {})
+                return Response(202, {"status": "accepted"})
 
         monkeypatch.setattr(cli, "HttpTransport", Accepting)
         monkeypatch.setattr(cli, "collect_local_report", lambda now: {"report_id": "r-1", "collected_at": str(now)})
@@ -347,7 +353,7 @@ class TestAgentCli:
 
         monkeypatch.setattr(cli, "HttpTransport", Rejecting)
         monkeypatch.setattr(cli, "collect_local_report", lambda now: {"report_id": "r-1"})
-        assert cli.main(["run", "--config", str(self._config(tmp_path))]) == 0
+        assert cli.main(["run", "--config", str(self._config(tmp_path))]) == cli.EXIT_REJECTED
         assert "report rejected by server" in caplog.text
 
     def test_run_without_config(self, tmp_path):

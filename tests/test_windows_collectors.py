@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 
 import pytest
 from helpers import NOW, FakeRunner, fixture_text, make_ctx, ps, windows_runner
@@ -112,18 +114,12 @@ class TestAntivirus:
         assert data["signature_updated_at"] == "2026-11-27T00:00:00Z"
         assert data["signature_age_days"] == 8.5
 
-    @pytest.mark.parametrize(
-        ("state", "enabled", "up_to_date"),
-        [
-            (397568, True, True),  # 0x061100: Defender on, current
-            (393472, False, True),  # 0x060100: Defender off
-            (266240, True, True),  # 0x041000: third party on, current
-            (266256, True, False),  # 0x041010: third party on, out of date
-            (262144, False, True),  # 0x040000: third party off
-        ],
-    )
-    def test_decode_product_state(self, state, enabled, up_to_date):
-        assert windows.decode_product_state(state) == (enabled, up_to_date)
+    @pytest.mark.parametrize("state", [0, 1, 2, 3])
+    def test_security_center_states(self, state):
+        product = windows.parse_security_center({"name": "AV", "state": state, "signatures": 1})[0]
+        assert product["enabled"] is (state == 0)
+        assert product["signature_up_to_date"] is True
+        assert product["realtime_enabled"] is None
 
     def test_security_center_skips_garbage_entries(self):
         products = windows.parse_security_center([{"displayName": "X", "productState": "n/a"}])
@@ -133,18 +129,18 @@ class TestAntivirus:
         runner = windows_runner(Get_MpComputerStatus=ps("windows/defender_passive.json"))
         data = windows.collect_antivirus(make_ctx(runner))
         assert data["product"] == "SentinelOne Agent"
-        assert data["source"] == "SecurityCenter2"
+        assert data["source"] == "IWSCProductList"
 
     def test_active_defender_skips_security_center(self):
         runner = windows_runner()
         data = windows.collect_antivirus(make_ctx(runner))
         assert data["product"] == "Microsoft Defender Antivirus"
-        assert not any("SecurityCenter2" in " ".join(call) for call in runner.calls)
+        assert not any("IWSCProductList" in " ".join(call) for call in runner.calls)
 
     def test_defender_missing_on_server_without_security_center(self):
         runner = windows_runner(
             Get_MpComputerStatus=ps(returncode=1, stderr="Get-MpComputerStatus : The term is not recognized"),
-            SecurityCenter2=ps(returncode=1, stderr="Invalid namespace"),
+            IWSCProductList=ps(returncode=1, stderr="Invalid namespace"),
         )
         with pytest.raises(CollectorError, match="not recognized"):
             windows.collect_antivirus(make_ctx(runner))
@@ -152,7 +148,7 @@ class TestAntivirus:
     def test_inactive_defender_reported_when_no_other_product(self):
         runner = windows_runner(
             Get_MpComputerStatus=ps("windows/defender_passive.json"),
-            SecurityCenter2=ps(text=""),
+            IWSCProductList=ps(text=""),
         )
         data = windows.collect_antivirus(make_ctx(runner))
         assert data["product"] == "Microsoft Defender Antivirus"
@@ -161,7 +157,7 @@ class TestAntivirus:
     def test_outdated_third_party_when_defender_unavailable(self):
         runner = windows_runner(
             Get_MpComputerStatus=ps(returncode=1, stderr="service not running"),
-            SecurityCenter2=ps("windows/securitycenter_outdated.json"),
+            IWSCProductList=ps("windows/securitycenter_outdated.json"),
         )
         data = windows.collect_antivirus(make_ctx(runner))
         assert data["product"] == "Contoso Endpoint Protection"
@@ -188,7 +184,9 @@ class TestBitLocker:
         assert data["system_volume_encrypted"] is False
 
     def test_numeric_strings_are_mapped(self):
-        data = windows.parse_bitlocker([{"MountPoint": "C:", "VolumeType": "0", "ProtectionStatus": "1"}])
+        data = windows.parse_bitlocker(
+            [{"MountPoint": "C:", "VolumeType": "0", "ProtectionStatus": "1", "VolumeStatus": "1"}]
+        )
         assert data["volumes"][0]["encrypted"] is True
 
     def test_only_removable_volumes(self):
@@ -254,5 +252,8 @@ def test_powershell_is_called_non_interactively():
     runner = FakeRunner({"Win32_OperatingSystem": ps("windows/os_win11.json")})
     windows.collect_os(make_ctx(runner))
     args = runner.calls[0]
-    assert args[:5] == ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass"]
+    assert Path(args[0]).name == "powershell.exe"
+    if os.name == "nt":
+        assert Path(args[0]).is_absolute()
+    assert args[1:5] == ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass"]
     assert "$ErrorActionPreference = 'Stop'" in args[-1]

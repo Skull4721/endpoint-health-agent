@@ -177,14 +177,14 @@ class TestRunChecks:
         def deny(*args, **kwargs):
             raise PermissionError(13, "Permission denied")
 
-        monkeypatch.setattr(Path, "read_text", deny)
+        monkeypatch.setattr(Path, "open", deny)
         with pytest.raises(CollectorError, match="permission denied reading /secret"):
             ctx.read_text("/secret")
 
         def broken(*args, **kwargs):
             raise OSError(5, "Input/output error")
 
-        monkeypatch.setattr(Path, "read_text", broken)
+        monkeypatch.setattr(Path, "open", broken)
         with pytest.raises(CollectorError, match="could not read /secret"):
             ctx.read_text("/secret")
 

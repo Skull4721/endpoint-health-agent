@@ -21,7 +21,7 @@ from eha_server.fleet import DeviceRow, DeviceState, classify, noncompliance_csv
 from eha_server.policy import Evaluation, Outcome, RuleResult, Severity, evaluate, load_policy
 from eha_server.simulator import DEMO_FLEET, SimDevice, align_demo_timestamps, simulate
 
-POLICY = load_policy((Path(__file__).parent.parent / "config" / "policy.yaml").read_text())
+POLICY = load_policy((Path(__file__).parent.parent / "config" / "policy.yaml").read_text(encoding="utf-8"))
 
 
 def evaluation(*failures: tuple[str, Severity, str]) -> Evaluation:
@@ -113,7 +113,9 @@ class ClientTransport:
 
 def test_agent_report_round_trip_through_server(client, tmp_path):
     """A report built by the real Windows collectors passes server validation and policy."""
-    code = client.post("/api/v1/admin/enrollment-codes", auth=ADMIN, json={}).json()["code"]
+    code = client.post("/api/v1/admin/enrollment-codes", auth=ADMIN, headers={"X-EHA-Admin": "1"}, json={}).json()[
+        "code"
+    ]
     token = client.post(
         "/api/v1/enroll", json={"enrollment_code": code, "hostname": "WS-ACCT-01", "os_family": "windows"}
     ).json()["device_token"]

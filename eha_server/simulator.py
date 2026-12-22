@@ -207,7 +207,7 @@ def _windows_checks(
                 "enabled": True,
                 "realtime_enabled": True,
                 "signature_up_to_date": True,
-                "source": "SecurityCenter2",
+                "source": "simulated vendor telemetry",
             }
         )
     else:
@@ -356,7 +356,10 @@ def simulate(
     steps = int(days * 24 / interval_hours)
     for device in fleet or DEMO_FLEET:
         code = client.post(
-            "/api/v1/admin/enrollment-codes", auth=admin_auth, json={"label": f"demo {device.hostname}", "ttl_hours": 1}
+            "/api/v1/admin/enrollment-codes",
+            auth=admin_auth,
+            headers={"X-EHA-Admin": "1"},
+            json={"label": f"demo {device.hostname}", "ttl_hours": 1},
         )
         code.raise_for_status()
         enrolled = client.post(

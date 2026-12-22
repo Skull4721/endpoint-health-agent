@@ -33,7 +33,7 @@ def linux_runner(**overrides) -> FakeRunner:
     responses = {
         "ufw status": ps("linux/ufw-active.txt"),
         "firewall-cmd": ps(text="not running\n", returncode=252),
-        "nft list ruleset": ps("linux/nft-input-drop.txt"),
+        "nft -j list ruleset": ps("linux/nft-input-drop.txt"),
         "lsblk": ps("linux/lsblk-lvm-on-luks.json"),
         "getent group": ps("linux/getent-group.txt", returncode=2),
         "dnf history": ps("linux/dnf-history-list.txt"),
@@ -119,9 +119,9 @@ class TestPatches:
         latest = linux.parse_apt_history(fixture_text("linux/apt-history.log"), eastern)
         assert latest == datetime(2026, 11, 20, 19, 4, 55, tzinfo=UTC)
 
-    def test_apt_block_without_end_date_uses_start(self):
+    def test_apt_block_without_end_date_is_not_a_completed_update(self):
         text = "Start-Date: 2026-11-01  10:00:00\nUpgrade: a (1, 2)\n"
-        assert linux.parse_apt_history(text, UTC) == datetime(2026, 11, 1, 10, tzinfo=UTC)
+        assert linux.parse_apt_history(text, UTC) is None
 
     def test_apt_history_with_no_upgrades(self):
         assert linux.parse_apt_history("Start-Date: 2026-11-01  10:00:00\nInstall: x\n", UTC) is None
@@ -200,7 +200,7 @@ class TestFirewall:
         assert data["backend"] == "ufw"
 
     def test_nothing_active(self):
-        runner = linux_runner(**{"ufw status": ps("linux/ufw-inactive.txt"), "nft list ruleset": ps(text="")})
+        runner = linux_runner(**{"ufw status": ps("linux/ufw-inactive.txt"), "nft -j list ruleset": ps(text="")})
         data = linux.collect_firewall(make_ctx(runner))
         assert data == {
             "enabled": False,
@@ -209,7 +209,7 @@ class TestFirewall:
         }
 
     def test_only_nft_available_as_non_root(self):
-        runner = FakeRunner({"nft list ruleset": ps(text="", returncode=1, stderr="Operation not permitted")})
+        runner = FakeRunner({"nft -j list ruleset": ps(text="", returncode=1, stderr="Operation not permitted")})
         with pytest.raises(CollectorError, match="Operation not permitted"):
             linux.collect_firewall(make_ctx(runner))
 

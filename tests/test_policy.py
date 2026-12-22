@@ -7,7 +7,7 @@ from helpers import NOW, ok, sample_report, unknown
 
 from eha_server.policy import Outcome, PolicyError, Severity, evaluate, load_policy
 
-POLICY = load_policy((Path(__file__).parent.parent / "config" / "policy.yaml").read_text())
+POLICY = load_policy((Path(__file__).parent.parent / "config" / "policy.yaml").read_text(encoding="utf-8"))
 
 
 def result(report: dict, rule_id: str):
@@ -179,10 +179,11 @@ class TestUnknownHandling:
         assert evaluation.compliant
         assert [w.reason for w in evaluation.warnings] == ["could not read encryption: Access denied"]
 
-    def test_missing_check_is_unknown(self):
+    def test_missing_firewall_fails_shipped_policy(self):
         report = sample_report()
         del report["checks"]["firewall"]
-        assert result(report, "firewall-on").reason == "the agent did not report 'firewall'"
+        assert result(report, "firewall-on").outcome is Outcome.FAIL
+        assert "the agent did not report 'firewall'" in result(report, "firewall-on").reason
 
     def test_on_unknown_fail(self):
         policy = load_policy("""

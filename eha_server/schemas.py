@@ -13,8 +13,8 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
-Short = Annotated[str, StringConstraints(max_length=200)]
-Name = Annotated[str, StringConstraints(min_length=1, max_length=256)]
+Short = Annotated[str, StringConstraints(max_length=200, pattern=r"^[^\x00]*$")]
+Name = Annotated[str, StringConstraints(min_length=1, max_length=256, pattern=r"^[^\x00]*$")]
 Percent = Annotated[float, Field(ge=0, le=100)]
 NonNegative = Annotated[float, Field(ge=0)]
 Hostname = Annotated[str, StringConstraints(min_length=1, max_length=253, pattern=r"^[A-Za-z0-9][A-Za-z0-9.\-_]*$")]
@@ -22,7 +22,7 @@ OsFamily = Literal["windows", "linux"]
 
 
 class Data(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="ignore", allow_inf_nan=False)
 
 
 class OsData(Data):
@@ -136,7 +136,7 @@ class Check(BaseModel, Generic[T]):
 
     status: CheckStatus
     data: T | None = None
-    error: Annotated[str, StringConstraints(max_length=500)] | None = None
+    error: Annotated[str, StringConstraints(max_length=500, pattern=r"^[^\x00]*$")] | None = None
 
     @model_validator(mode="after")
     def _data_matches_status(self) -> Check[T]:
@@ -170,11 +170,18 @@ class ReportIn(BaseModel):
 
     schema_version: Literal[1]
     report_id: UUID
-    agent_version: Annotated[str, StringConstraints(max_length=32)]
+    agent_version: Annotated[str, StringConstraints(max_length=32, pattern=r"^[^\x00]*$")]
     collected_at: AwareDatetime
     hostname: Hostname
     os_family: OsFamily
     checks: Checks
+
+    @model_validator(mode="after")
+    def _consistent_family(self) -> ReportIn:
+        os_check = self.checks.os
+        if os_check and os_check.data and os_check.data.family != self.os_family:
+            raise ValueError("OS check family disagrees with report")
+        return self
 
 
 class EnrollIn(BaseModel):
@@ -193,7 +200,7 @@ class EnrollOut(BaseModel):
 class EnrollmentCodeIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    label: Annotated[str, StringConstraints(max_length=200)] | None = None
+    label: Annotated[str, StringConstraints(max_length=200, pattern=r"^[^\x00]*$")] | None = None
     ttl_hours: int | None = Field(default=None, ge=1, le=24 * 30)
 
 

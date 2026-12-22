@@ -34,7 +34,7 @@
       {% if r.fix %}<details open><summary>How to fix</summary><pre class="fix">{{ r.fix }}</pre></details>{% endif %}
     </article>
     {% else %}
-    <p class="ok-box">{% if results %}Nothing to fix: every rule that applies to this device passes.{% else %}No report received yet.{% endif %}</p>
+    <p class="ok-box">{% if unknown %}No confirmed failures. Some checks could not be verified.{% elif results %}Nothing to fix: every rule that applies to this device passes.{% else %}No report received yet.{% endif %}</p>
     {% endfor %}
 
     {% if unknown %}
@@ -62,7 +62,7 @@
       <div class="timeline" role="img" aria-label="Compliance per report, oldest to newest">
         {% for t in timeline %}<span class="tick {{ 'tick-ok' if t.compliant else 'tick-bad' }}" title="{{ t.at.strftime('%Y-%m-%d %H:%M') }}: {{ 'compliant' if t.compliant else 'non-compliant' }}"></span>{% endfor %}
       </div>
-      <p class="sub">Compliance per report since {{ history_start.strftime('%Y-%m-%d %H:%M') }}</p>
+      <p class="sub">Current policy evaluated at each report time since {{ history_start.strftime('%Y-%m-%d %H:%M') }}</p>
       {% for label, chart in charts.items() %}
       <div class="spark">
         <div class="spark-head"><span>{{ label }}</span><strong>{% if chart.latest is not none %}{{ '%.1f'|format(chart.latest) }}{% else %}n/a{% endif %}</strong></div>
@@ -85,7 +85,7 @@
     <h3>Disks</h3>
     {% if disks %}
     <table class="compact"><thead><tr><th>Volume</th><th class="num">Free</th><th class="num">Size</th></tr></thead><tbody>
-      {% for v in disks.volumes %}<tr><td>{{ v.mount }}</td><td class="num">{{ v.free_percent }}%<svg class="bar" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="bar-track" width="100" height="6" rx="3"/><rect class="bar-fill{{ ' bar-low' if v.free_percent < 15 else '' }}" width="{{ v.free_percent }}" height="6" rx="3"/></svg></td><td class="num">{{ v.total_gb }} GB</td></tr>{% endfor %}
+      {% for v in disks.volumes %}<tr><td>{{ v.mount }}</td><td class="num">{{ v.free_percent }}%<svg class="bar" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="bar-track" width="100" height="6" rx="3"/><rect class="bar-fill{{ ' bar-low' if v.free_percent < disk_min else '' }}" width="{{ v.free_percent }}" height="6" rx="3"/></svg></td><td class="num">{{ v.total_gb }} GB</td></tr>{% endfor %}
     </tbody></table>
     {% else %}<p class="muted">{{ (checks.get('disks') or {}).get('error') or 'not reported' }}</p>{% endif %}
   </section>
@@ -114,7 +114,7 @@
     {% set osd = (checks.get('os') or {}).get('data') %}
     <dl class="kv">
       <dt>Local admins</dt><dd>{% if admins %}{% for m in admins.members %}<code>{{ m.name }}</code>{% if not loop.last %}, {% endif %}{% endfor %}{% else %}<span class="muted">{{ (checks.get('local_admins') or {}).get('error') }}</span>{% endif %}</dd>
-      <dt>Logged in</dt><dd>{% if users and users.users %}{{ users.users|join(', ') }}{% else %}<span class="muted">nobody</span>{% endif %}</dd>
+      <dt>Logged in</dt><dd>{% if not users %}unknown{% elif users.users %}{{ users.users|join(', ') }}{% else %}<span class="muted">nobody</span>{% endif %}</dd>
       <dt>OS build</dt><dd>{% if osd %}{{ osd.name }}{% if osd.version %} {{ osd.version }}{% endif %}{% if osd.build %} · build {{ osd.build }}{% endif %}{% endif %}</dd>
       <dt>Uptime</dt><dd>{% if up %}{{ '%.1f'|format(up.uptime_days) }} days{% endif %}</dd>
     </dl>

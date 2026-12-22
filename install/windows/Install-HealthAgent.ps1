@@ -10,14 +10,12 @@
     3. Enrolls the device with a one-time enrollment code.
     4. Registers a scheduled task that runs as SYSTEM at startup and every 15 minutes.
 
-    Run it from a checkout of the repository (or a copy of it on a file share).
-    Supports -WhatIf to show what would change without changing anything.
+    Use a reviewed wheel, an independently verified digest and an all-users Python 3.11+ installation.
+    Use -StageOnly to install and verify the software without enrollment or task registration.
+    Supply a one-time code at the hidden prompt, or use -CodeStdin with a protected standard input stream.
 
 .EXAMPLE
-    .\install\windows\Install-HealthAgent.ps1 -ServerUrl https://health.example.internal -EnrollmentCode ABCD-EFGH-JKLM-NPQR
-
-.EXAMPLE
-    .\install\windows\Install-HealthAgent.ps1 -ServerUrl https://health.example.internal -EnrollmentCode ABCD-EFGH-JKLM-NPQR -CaBundle C:\certs\internal-ca.pem -WhatIf
+    .\install\windows\Install-HealthAgent.ps1 -ServerUrl https://health.example.internal -Wheel $file -Sha256 $digest -PythonExe $python
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
@@ -26,12 +24,18 @@ param(
     [string]$ServerUrl,
 
     [Parameter(Mandatory = $true)]
-    [ValidateLength(8, 64)]
-    [string]$EnrollmentCode,
+    [string]$Wheel,
 
+    [Parameter(Mandatory = $true)]
+    [ValidatePattern('^[A-Fa-f0-9]{64}$')]
+    [string]$Sha256,
+
+    [Parameter(Mandatory = $true)]
+    [string]$PythonExe,
+
+    [switch]$CodeStdin,
+    [switch]$StageOnly,
     [string]$CaBundle,
-
-    [string]$PythonExe = 'py.exe',
 
     [string]$InstallDir = (Join-Path $env:ProgramFiles 'EndpointHealthAgent'),
 
@@ -41,7 +45,9 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'AgentPaths.ps1')
 
+$InstallDir = [IO.Path]::GetFullPath($InstallDir)
 $TaskName = 'Endpoint Health Agent'
 $DataDir = Join-Path $env:ProgramData 'EndpointHealthAgent'
 $ConfigPath = Join-Path $DataDir 'agent.json'
@@ -52,52 +58,80 @@ $SourceDir = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 
 function Invoke-Checked {
     param([string]$FilePath, [string[]]$Arguments)
-    & $FilePath @Arguments
+    $priorPath = $env:Path
+    try {
+        $env:Path = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
+        & $FilePath @Arguments
+    } finally {
+        $env:Path = $priorPath
+    }
     if ($LASTEXITCODE -ne 0) {
         throw "$FilePath exited with code $LASTEXITCODE"
     }
 }
 
 # --- 1. Python environment --------------------------------------------------------------------
-if (-not (Get-Command $PythonExe -ErrorAction SilentlyContinue)) {
-    throw "Python launcher '$PythonExe' not found. Install Python 3.11+ for all users, or pass -PythonExe."
+if (-not [IO.Path]::IsPathRooted($PythonExe) -or
+    (Split-Path $PythonExe -Leaf) -ne 'python.exe' -or -not (Test-Path -LiteralPath $PythonExe -PathType Leaf)) {
+    throw 'Provide the full path to a trusted all-users python.exe.'
 }
-
+$PythonExe = (Resolve-Path -LiteralPath $PythonExe).Path
+if (-not $StageOnly -and -not $PythonExe.StartsWith(($env:ProgramFiles + '\'), [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Use a trusted all-users Python under Program Files for a SYSTEM task.'
+}
+if ((Split-Path $InstallDir -Parent) -ne $env:ProgramFiles) {
+    throw 'Choose a dedicated folder directly under Program Files.'
+}
+$Wheel = (Resolve-Path -LiteralPath $Wheel).Path
+if ((Split-Path $Wheel -Leaf) -notmatch '^endpoint_health_agent-[a-zA-Z0-9._-]+\.whl$') {
+    throw 'Expected an endpoint_health_agent wheel.'
+}
 if ($PSCmdlet.ShouldProcess($VenvDir, 'Create virtual environment and install agent')) {
-    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-    if ((Split-Path -Path $PythonExe -Leaf) -in @('py', 'py.exe')) {
-        Invoke-Checked $PythonExe @('-3', '-m', 'venv', $VenvDir)
-    } else {
-        Invoke-Checked $PythonExe @('-m', 'venv', $VenvDir)
+    Initialize-AgentDirectory -LiteralPath $InstallDir
+    Assert-AgentTree -LiteralPath $InstallDir
+    if (Test-Path -LiteralPath $VenvDir) { throw 'Review and uninstall the old agent before installing.' }
+    $staged = Join-Path $InstallDir (Split-Path $Wheel -Leaf)
+    Copy-Item -LiteralPath $Wheel -Destination $staged -Force
+    try {
+        if ((Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash -ne $Sha256) { throw 'Wheel hash mismatch.' }
+        Invoke-Checked $PythonExe @('-I', '-c', 'import sys; sys.exit(sys.version_info < (3,11))')
+        Invoke-Checked $PythonExe @('-I', '-m', 'venv', $VenvDir)
+        $pip = @('-I', '-m', 'pip', '--isolated')
+        $lock = Join-Path $SourceDir 'requirements-agent.lock'
+        Invoke-Checked $AgentPython ($pip + @('install', '--no-cache-dir', '--only-binary=:all:', '--require-hashes', '-r', $lock))
+        Invoke-Checked $AgentPython ($pip + @('install', '--no-index', '--no-deps', $staged))
+        Invoke-Checked $AgentPython ($pip + @('check'))
+    } finally {
+        Remove-Item -LiteralPath $staged -Force
     }
-    Invoke-Checked $AgentPython @('-m', 'pip', 'install', '--quiet', '--upgrade', 'pip')
-    # Installs only the agent (psutil); the server extras are not needed on endpoints.
-    Invoke-Checked $AgentPython @('-m', 'pip', 'install', '--quiet', $SourceDir)
 }
 
 # --- 2. Private data folder (holds the device token) ------------------------------------------
 if ($PSCmdlet.ShouldProcess($DataDir, 'Create data folder readable only by SYSTEM and Administrators')) {
-    New-Item -ItemType Directory -Path $QueueDir -Force | Out-Null
-    # Remove inherited permissions (BUILTIN\Users can read ProgramData by default), then grant
-    # full control to SYSTEM (S-1-5-18) and Administrators (S-1-5-32-544) only. SIDs keep this
-    # working on non-English editions of Windows.
-    Invoke-Checked 'icacls.exe' @($DataDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F')
+    Initialize-AgentDirectory -LiteralPath $DataDir
+    Initialize-AgentDirectory -LiteralPath $QueueDir
+    Assert-AgentTree -LiteralPath $DataDir
 }
+
+if ($StageOnly) { return }
 
 # --- 3. Enrollment ----------------------------------------------------------------------------
 if ($PSCmdlet.ShouldProcess($ServerUrl, 'Enroll this device')) {
-    $enrollArgs = @('-m', 'eha_agent', 'enroll', '--server', $ServerUrl, '--code', $EnrollmentCode,
+    $enrollArgs = @('-I', '-m', 'eha_agent', 'enroll', '--server', $ServerUrl,
         '--config', $ConfigPath, '--queue-dir', $QueueDir)
+    if ($CodeStdin) { $enrollArgs += @('--code-stdin') }
     if ($CaBundle) {
         if (-not (Test-Path -LiteralPath $CaBundle)) { throw "CA bundle not found: $CaBundle" }
-        $enrollArgs += @('--ca-bundle', $CaBundle)
+        $bundle = Join-Path $InstallDir 'ca.pem'
+        Copy-Item -LiteralPath $CaBundle -Destination $bundle -Force
+        $enrollArgs += @('--ca-bundle', $bundle)
     }
     Invoke-Checked $AgentPython $enrollArgs
 }
 
 # --- 4. Scheduled task ------------------------------------------------------------------------
 $action = New-ScheduledTaskAction -Execute $AgentPython `
-    -Argument "-m eha_agent run --config `"$ConfigPath`"" `
+    -Argument "-I -m eha_agent run --config `"$ConfigPath`"" `
     -WorkingDirectory $InstallDir
 
 $atStartup = New-ScheduledTaskTrigger -AtStartup

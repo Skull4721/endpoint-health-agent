@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from concurrent.futures import Future, TimeoutError
 from datetime import UTC, datetime
+from threading import Thread
 from typing import Any
 
 from ..commands import CollectorError
@@ -77,7 +79,28 @@ def should_report_partition(mountpoint: str, fstype: str, opts: str) -> bool:
     return not any(mountpoint.startswith(prefix) for prefix in SKIPPED_MOUNT_PREFIXES)
 
 
+DISK_TIMEOUT = 15.0
+
+
 def collect_disks(ctx: CollectContext) -> CheckData:
+    # OS calls on unresponsive mounts can block indefinitely. A daemon does
+    # not hold up the one-shot agent at shutdown.
+    result: Future[CheckData] = Future()
+
+    def run() -> None:
+        try:
+            result.set_result(_disk_inventory(ctx))
+        except Exception as exc:  # noqa: BLE001 - forward to the caller for per-check handling
+            result.set_exception(exc)
+
+    Thread(target=run, daemon=True).start()
+    try:
+        return result.result(timeout=DISK_TIMEOUT)
+    except TimeoutError as exc:
+        raise CollectorError("disk inventory timed out") from exc
+
+
+def _disk_inventory(ctx: CollectContext) -> CheckData:
     volumes: list[dict[str, Any]] = []
     seen_devices: set[str] = set()
     errors: list[str] = []
@@ -94,6 +117,8 @@ def collect_disks(ctx: CollectContext) -> CheckData:
             continue
         if usage.total == 0:
             continue
+        if len(volumes) >= 64:
+            raise CollectorError("disk inventory exceeds 64 volumes")
         seen_devices.add(part.device)
         volumes.append(
             {
@@ -110,5 +135,10 @@ def collect_disks(ctx: CollectContext) -> CheckData:
 
 
 def collect_logged_in_users(ctx: CollectContext) -> CheckData:
-    names = sorted({session.name for session in ctx.psutil.users() if session.name})
-    return {"users": names}
+    names = set()
+    for session in ctx.psutil.users():
+        if session.name:
+            names.add(session.name)
+        if len(names) > 200:
+            raise CollectorError("user inventory exceeds 200 users")
+    return {"users": sorted(names)}

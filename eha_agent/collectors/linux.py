@@ -97,20 +97,23 @@ def parse_apt_history(text: str, local_tz: tzinfo) -> datetime | None:
     start: datetime | None = None
     end: datetime | None = None
     upgraded = False
+    failed = False
     for line in [*text.splitlines(), ""]:
         match = _APT_DATE.match(line)
         if match:
             stamp = datetime.fromisoformat(f"{match.group(2)} {match.group(3)}").replace(tzinfo=local_tz)
             if match.group(1) == "Start":
-                start, end, upgraded = stamp, None, False
+                start, end, upgraded, failed = stamp, None, False, False
             else:
                 end = stamp
             continue
+        if line.startswith("Error:"):
+            failed = True
         if line.startswith("Upgrade:"):
             upgraded = True
         if line.strip() == "" and start is not None:
-            if upgraded:
-                finished = end or start
+            if upgraded and not failed and end is not None and end >= start:
+                finished = end
                 if latest is None or finished > latest:
                     latest = finished
             start, end, upgraded = None, None, False
@@ -130,13 +133,19 @@ def parse_dnf_history(text: str, local_tz: tzinfo) -> datetime | None:
             continue
         if "|" in line:
             columns = [c.strip() for c in line.split("|")]
-            command = columns[1].lower() if len(columns) > 1 else ""
-            actions = {a.strip().lower() for a in columns[3].split(",")} if len(columns) > 3 else set()
+            if len(columns) != 5 or not columns[0].isdigit() or not _DNF_DATE.fullmatch(columns[2]):
+                continue
+            # Skip aborted, failed, empty and ambiguous transactions.
+            if not re.fullmatch(r"[1-9]\d*(?:\s+EE)?", columns[4]):
+                continue
+            if not {a.strip().lower() for a in columns[3].split(",")} & _DNF_UPGRADE_ACTIONS:
+                continue
+            match = _DNF_DATE.fullmatch(columns[2])
         else:
-            command = line[: match.start()].lower()
-            actions = set()
-        if not (actions & _DNF_UPGRADE_ACTIONS or re.search(r"\b(upgrade|update)\b", command)):
-            continue
+            if not re.match(r"^\s*\d+\s+(?:dnf5?\s+)?(?:upgrade|update)\b", line, re.I):
+                continue
+            if not re.fullmatch(r"\s+[1-9]\d*\s*", line[match.end() :]):
+                continue
         stamp = datetime.fromisoformat(match.group(1)).replace(tzinfo=local_tz)
         if latest is None or stamp > latest:
             latest = stamp
@@ -199,30 +208,31 @@ def parse_firewalld_state(returncode: int, stdout: str) -> bool | None:
 
 
 def parse_nft_ruleset(text: str) -> bool:
-    """True if any input-hook chain drops or rejects traffic.
-
-    An empty ruleset, or input chains with policy accept and no drop/reject
-    rules, means traffic is not filtered.
-    """
-    in_input_chain = False
-    filtering = False
-    depth = 0
-    chain_depth = None
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if line.startswith("chain ") and line.endswith("{"):
-            chain_depth = depth
-            in_input_chain = False
-        if "hook input" in line and chain_depth is not None:
-            in_input_chain = True
-            if re.search(r"policy\s+drop", line):
-                filtering = True
-        elif in_input_chain and re.search(r"\b(drop|reject)\b", line):
-            filtering = True
-        depth += line.count("{") - line.count("}")
-        if chain_depth is not None and depth <= chain_depth:
-            chain_depth, in_input_chain = None, False
-    return filtering
+    """Look for input-hook filtering in nft JSON, ignoring comments and other chains."""
+    if not text.strip():
+        return False
+    try:
+        items = json.loads(text)["nftables"]
+        if not isinstance(items, list):
+            raise ValueError
+        hooks = set()
+        for item in items:
+            chain = item.get("chain", {})
+            if chain.get("hook") == "input" and chain.get("family") in {"ip", "ip6", "inet"}:
+                if chain.get("policy") == "drop":
+                    return True
+                hooks.add((chain["family"], chain["table"], chain["name"]))
+        for item in items:
+            rule = item.get("rule")
+            if (
+                rule
+                and (rule["family"], rule["table"], rule["chain"]) in hooks
+                and any(isinstance(expr, dict) and ("drop" in expr or "reject" in expr) for expr in rule["expr"])
+            ):
+                return True
+    except (ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise CollectorError("invalid nftables JSON") from exc
+    return False
 
 
 def collect_firewall(ctx: CollectContext) -> CheckData:
@@ -251,7 +261,7 @@ def collect_firewall(ctx: CollectContext) -> CheckData:
             raise CollectorError(result.stderr.strip()[:200] or f"exit {result.returncode}")
         return parse_nft_ruleset(result.stdout)
 
-    probe("nftables", ["nft", "list", "ruleset"], nft)
+    probe("nftables", ["nft", "-j", "list", "ruleset"], nft)
 
     if not findings:
         raise CollectorError("could not determine firewall state: " + "; ".join(errors))
@@ -362,8 +372,11 @@ ADMIN_GROUPS = ("sudo", "wheel", "admin")
 def parse_admins(group_text: str, passwd_text: str) -> CheckData:
     members: list[CheckData] = []
     seen: set[str] = set()
+    primary_groups: dict[str, list[str]] = {}
     for line in passwd_text.splitlines():
         fields = line.split(":")
+        if len(fields) >= 4:
+            primary_groups.setdefault(fields[3], []).append(fields[0])
         if len(fields) >= 4 and fields[2] == "0" and fields[0] not in seen:
             seen.add(fields[0])
             members.append({"name": fields[0], "kind": "user", "source": "uid0"})
@@ -371,7 +384,8 @@ def parse_admins(group_text: str, passwd_text: str) -> CheckData:
         fields = line.strip().split(":")
         if len(fields) < 4 or fields[0] not in ADMIN_GROUPS:
             continue
-        for user in filter(None, (u.strip() for u in fields[3].split(","))):
+        users = [*fields[3].split(","), *primary_groups.get(fields[2], [])]
+        for user in filter(None, (u.strip() for u in users)):
             if user not in seen:
                 seen.add(user)
                 members.append({"name": user, "kind": "user", "source": f"group:{fields[0]}"})

@@ -12,8 +12,9 @@ from fastapi.templating import Jinja2Templates
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .deps import AppState, get_session, load_fleet, now, require_admin, state
-from .fleet import DeviceState, classify, sort_rows, sparkline, summarise
+from .deps import AppState, get_session, now, require_admin, state
+from .fleet import DeviceState, classify, sparkline
+from .inventory import hydrate, inventory
 from .models import Device, Report
 from .policy import Outcome, evaluate
 
@@ -40,25 +41,25 @@ templates.env.globals["ago"] = ago
 def overview(
     request: Request,
     state_filter: str | None = Query(None, alias="state"),
-    q: str | None = None,
+    q: str | None = Query(None, max_length=253),
+    page: int = Query(1, ge=1),
     _: str = Depends(require_admin),
     session: Session = Depends(get_session),
     app: AppState = Depends(state),
     current: datetime = Depends(now),
 ) -> HTMLResponse:
-    rows = sort_rows(load_fleet(session, app, current))
-    summary = summarise(rows)
-    visible = rows
-    if state_filter in {s.value for s in DeviceState}:
-        visible = [r for r in visible if r.state.value == state_filter]
-    if q:
-        needle = q.strip().lower()
-        visible = [r for r in visible if needle in r.hostname.lower()]
+    states = {state_filter} if state_filter in {s.value for s in DeviceState} else None
+    fleet = inventory(session, app.policy, current, app.cache, q=q or "", states=states)
+    start = (page - 1) * 100
+    visible = list(hydrate(session, app.policy, current, fleet.ids[start : start + 100]))
+    summary = fleet.summary
     return templates.TemplateResponse(
         request,
         "overview.html",
         {
             "rows": visible,
+            "page": page,
+            "more": start + 100 < len(fleet.ids),
             "summary": summary,
             "state_filter": state_filter,
             "q": q or "",
@@ -80,29 +81,46 @@ def device_detail(
     device = session.get(Device, device_id)
     if device is None:
         raise HTTPException(404, "device not found")
-    history = list(
-        reversed(
-            session.scalars(
-                select(Report)
-                .where(Report.device_id == device.id)
-                .order_by(Report.collected_at.desc())
-                .limit(app.settings.history_points)
-            ).all()
-        )
+    request.state.device_id = device.id
+    history = []
+    timeline = []
+    latest = None
+    reports = session.scalars(
+        select(Report)
+        .where(Report.device_id == device.id)
+        .order_by(Report.collected_at.desc(), Report.id.desc())
+        .limit(app.settings.history_points)
+        .execution_options(yield_per=8)
     )
-    latest = next((r for r in history if r.id == device.latest_report_id), history[-1] if history else None)
+    for report in reports:
+        if latest is None or report.id == device.latest_report_id:
+            latest = report
+        history.append(
+            (report.min_disk_free_percent, report.memory_percent, report.cpu_percent, report.av_signature_age_days)
+        )
+        timeline.append(
+            {
+                "at": report.collected_at,
+                "compliant": evaluate(app.policy, report.payload, report.collected_at).compliant,
+            }
+        )
+    history.reverse()
+    timeline.reverse()
     evaluation = evaluate(app.policy, latest.payload, current) if latest else None
     device_state = classify(device.last_collected_at, evaluation, current, app.policy.stale_after_hours)
-
-    # Re-evaluate each historical report against the policy as it was at collection time.
-    timeline = [
-        {"at": r.collected_at, "compliant": evaluate(app.policy, r.payload, r.collected_at).compliant} for r in history
-    ]
+    disk_min = max(
+        (
+            r.parsed_params.min_percent
+            for r in app.policy.rules
+            if r.type == "disk_free_percent" and device.os_family in r.applies_to
+        ),
+        default=0,
+    )
     charts = {
-        "Lowest disk free (%)": sparkline([r.min_disk_free_percent for r in history], floor=0),
-        "Memory used (%)": sparkline([r.memory_percent for r in history], floor=0, ceiling=100),
-        "CPU (%)": sparkline([r.cpu_percent for r in history], floor=0, ceiling=100),
-        "AV signature age (days)": sparkline([r.av_signature_age_days for r in history], floor=0),
+        "Lowest disk free (%)": sparkline([r[0] for r in history], floor=0),
+        "Memory used (%)": sparkline([r[1] for r in history], floor=0, ceiling=100),
+        "CPU (%)": sparkline([r[2] for r in history], floor=0, ceiling=100),
+        "AV signature age (days)": sparkline([r[3] for r in history], floor=0),
     }
     results = []
     if evaluation:
@@ -119,7 +137,8 @@ def device_detail(
             "checks": checks,
             "charts": charts,
             "timeline": timeline,
-            "history_start": history[0].collected_at if history else None,
+            "history_start": timeline[0]["at"] if timeline else None,
+            "disk_min": disk_min,
             "now": current,
             "stale_hours": app.policy.stale_after_hours,
         },

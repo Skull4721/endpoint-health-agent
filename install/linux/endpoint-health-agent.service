@@ -8,7 +8,8 @@ After=network-online.target
 Type=oneshot
 # Root is needed to read the firewall ruleset (nft/ufw) and block-device encryption state.
 User=root
-ExecStart=/opt/endpoint-health-agent/venv/bin/python -m eha_agent run --config /etc/endpoint-health-agent/agent.json
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/opt/endpoint-health-agent/venv/bin/python -I -m eha_agent run --config /etc/endpoint-health-agent/agent.json
 TimeoutStartSec=300
 Nice=10
 IOSchedulingClass=idle

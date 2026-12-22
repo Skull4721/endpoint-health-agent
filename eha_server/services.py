@@ -6,11 +6,11 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import case, delete, func, literal, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from .models import Device, EnrollmentCode, Report
+from .models import Device, EnrollmentCode, Report, RetiredReport, UTCDateTime
 from .schemas import EnrollIn, ReportIn
 from .security import hash_secret, new_device_token, new_enrollment_code, normalise_code
 
@@ -84,12 +84,17 @@ def authenticate_device(session: Session, token: str | None) -> Device:
 
 
 def revoke_device(session: Session, device_id: str, now: datetime) -> Device:
-    device = session.get(Device, device_id)
+    session.execute(
+        update(Device)
+        .where(Device.id == device_id, Device.revoked_at.is_(None))
+        .values(revoked_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    device = session.get(Device, device_id, populate_existing=True)
     if device is None:
+        session.rollback()
         raise ServiceError(404, "device not found")
-    if device.revoked_at is None:
-        device.revoked_at = now
-        session.commit()
+    session.commit()
     return device
 
 
@@ -130,13 +135,30 @@ def ingest_report(
     if collected_at < received_at - timedelta(hours=max_age_hours):
         raise ServiceError(422, f"report is older than {max_age_hours} hours")
 
+    device_id, token_hash = device.id, device.token_hash
     report_uuid = str(report.report_id)
-    if session.scalar(select(Report.id).where(Report.report_uuid == report_uuid)) is not None:
-        raise ServiceError(409, "report already received")
-
     payload = report.model_dump(mode="json")
+    # Get the device write lock first, including on SQLite. Do not use the
+    # detached authentication snapshot for any decision about current state.
+    active = session.execute(
+        update(Device)
+        .where(Device.id == device_id, Device.token_hash == token_hash, Device.revoked_at.is_(None))
+        .values(
+            last_seen_at=case(
+                (
+                    or_(Device.last_seen_at.is_(None), Device.last_seen_at < received_at),
+                    literal(received_at, type_=UTCDateTime()),
+                ),
+                else_=Device.last_seen_at,
+            )
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if active.rowcount != 1:
+        session.rollback()
+        raise ServiceError(401, "invalid or revoked device token")
     row = Report(
-        device_id=device.id,
+        device_id=device_id,
         report_uuid=report_uuid,
         collected_at=collected_at,
         received_at=received_at,
@@ -146,18 +168,62 @@ def ingest_report(
     session.add(row)
     try:
         session.flush()
-    except IntegrityError as exc:  # a concurrent duplicate slipped past the check above
+        # Check AFTER insert so a concurrent prune cannot open a replay window.
+        if session.get(RetiredReport, report_uuid) is not None:
+            session.rollback()
+            raise ServiceError(409, "report identity conflict")
+    except IntegrityError as exc:
         session.rollback()
+        existing = session.scalar(select(Report).where(Report.report_uuid == report_uuid))
+        if existing is None:
+            raise
+        if existing.device_id != device_id or existing.payload != payload:
+            raise ServiceError(409, "report identity conflict") from exc
         raise ServiceError(409, "report already received") from exc
 
-    device.last_seen_at = received_at
-    device.hostname = report.hostname
-    if device.last_collected_at is None or collected_at >= device.last_collected_at:
-        # Queued reports can arrive out of order; only the newest one is "current".
-        device.last_collected_at = collected_at
-        device.latest_report_id = row.id
-        os_check = payload["checks"].get("os") or {}
-        if os_check.get("data"):
-            device.os_name = os_check["data"]["name"]
+    os_data = (payload["checks"].get("os") or {}).get("data")
+    session.execute(
+        update(Device)
+        .where(
+            Device.id == device_id, or_(Device.last_collected_at.is_(None), Device.last_collected_at <= collected_at)
+        )
+        .values(
+            last_collected_at=collected_at,
+            latest_report_id=row.id,
+            hostname=report.hostname,
+            os_name=os_data["name"] if os_data else None,
+        )
+        .execution_options(synchronize_session=False)
+    )
     session.commit()
+    if device in session:
+        session.expire(device)
     return row
+
+
+def prune_reports(session: Session, cutoff: datetime, *, apply: bool = False) -> int:
+    """Commit bounded batches. An interrupted cleanup can be safely resumed."""
+    old = (
+        Report.collected_at < cutoff,
+        ~select(Device.id).where(Device.id == Report.device_id, Device.latest_report_id == Report.id).exists(),
+    )
+    if not apply:
+        return session.scalar(select(func.count()).select_from(Report).where(*old)) or 0
+    removed = 0
+    while True:
+        if session.get_bind().dialect.name == "sqlite":
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        batch = session.execute(
+            select(Report.id, Report.report_uuid)
+            .where(*old)
+            .order_by(Report.collected_at, Report.id)
+            .limit(500)
+            .with_for_update(skip_locked=True)
+        ).all()
+        if not batch:
+            session.commit()
+            return removed
+        session.add_all(RetiredReport(report_uuid=row.report_uuid) for row in batch)
+        session.execute(delete(Report).where(Report.id.in_([row.id for row in batch])))
+        session.commit()
+        removed += len(batch)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import csv
 import io
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -68,11 +68,12 @@ _STATE_ORDER = {DeviceState.STALE: 1, DeviceState.NONCOMPLIANT: 0, DeviceState.P
 def sort_rows(rows: Iterable[DeviceRow]) -> list[DeviceRow]:
     """Most urgent first: non-compliant by worst severity, then stale, pending, compliant."""
 
-    def key(row: DeviceRow) -> tuple[int, int, int, str]:
-        severity = row.worst_severity.rank if row.worst_severity else 0
-        return (_STATE_ORDER[row.state], -severity, -len(row.failing), row.hostname.lower())
+    return sorted(rows, key=sort_key)
 
-    return sorted(rows, key=key)
+
+def sort_key(row: DeviceRow) -> tuple[int, int, int, str]:
+    severity = row.worst_severity.rank if row.worst_severity else 0
+    return (_STATE_ORDER[row.state], -severity, -len(row.failing), row.hostname.lower())
 
 
 @dataclass(frozen=True)
@@ -82,16 +83,17 @@ class FleetSummary:
     top_failing_rules: list[tuple[str, str, Severity, int]]
 
 
-def summarise(rows: Sequence[DeviceRow], limit: int = 6) -> FleetSummary:
-    counts = Counter(row.state for row in rows)
+def summarise(rows: Iterable[DeviceRow], limit: int = 6) -> FleetSummary:
+    counts: Counter[DeviceState] = Counter()
     rule_counter: Counter[tuple[str, str, Severity]] = Counter()
     for row in rows:
+        counts[row.state] += 1
         if row.state is DeviceState.NONCOMPLIANT:
             for result in row.failing:
                 rule_counter[(result.rule_id, result.title, result.severity)] += 1
     top = sorted(rule_counter.items(), key=lambda item: (-item[0][2].rank, -item[1], item[0][0]))
     return FleetSummary(
-        total=len(rows),
+        total=sum(counts.values()),
         counts={state: counts.get(state, 0) for state in DeviceState},
         top_failing_rules=[(rid, title, sev, n) for (rid, title, sev), n in top[:limit]],
     )
@@ -114,17 +116,24 @@ CSV_COLUMNS = [
 def _csv_safe(value: object) -> str:
     """Stop spreadsheet formula injection: hostnames and reasons come from devices."""
     text = "" if value is None else str(value)
-    if text[:1] in ("=", "+", "-", "@", "\t", "\r"):
+    if text.startswith(("\t", "\r", "\n")) or text.lstrip().startswith(("=", "+", "-", "@", "＝", "＋", "－", "＠")):
         return "'" + text
     return text
 
 
 def noncompliance_csv(rows: Iterable[DeviceRow], stale_after_hours: float) -> str:
     """One line per failing rule per device, plus one line per stale device."""
+    return "".join(csv_chunks(sort_rows(rows), stale_after_hours))
+
+
+def csv_chunks(rows: Iterable[DeviceRow], stale_after_hours: float) -> Iterator[str]:
     buffer = io.StringIO()
     writer = csv.writer(buffer, lineterminator="\r\n")
     writer.writerow(CSV_COLUMNS)
-    for row in sort_rows(rows):
+    yield buffer.getvalue()
+    for row in rows:
+        buffer.seek(0)
+        buffer.truncate()
         base = [
             row.hostname,
             row.device_id,
@@ -138,7 +147,8 @@ def noncompliance_csv(rows: Iterable[DeviceRow], stale_after_hours: float) -> st
         if row.state in (DeviceState.NONCOMPLIANT, DeviceState.STALE):
             for result in row.failing:
                 writer.writerow([_csv_safe(v) for v in [*base, result.rule_id, result.severity.value, result.reason]])
-    return buffer.getvalue()
+        if buffer.tell():
+            yield buffer.getvalue()
 
 
 # -------------------------------------------------------------------- charts

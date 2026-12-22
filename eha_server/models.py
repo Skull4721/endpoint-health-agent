@@ -70,7 +70,10 @@ class EnrollmentCode(Base):
 
 class Report(Base):
     __tablename__ = "reports"
-    __table_args__ = (Index("ix_reports_device_collected", "device_id", "collected_at"),)
+    __table_args__ = (
+        Index("ix_reports_device_collected", "device_id", "collected_at"),
+        Index("ix_reports_cleanup", "collected_at", "id"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     device_id: Mapped[str] = mapped_column(ForeignKey("devices.id", ondelete="CASCADE"))
@@ -85,3 +88,15 @@ class Report(Base):
     av_signature_age_days: Mapped[float | None] = mapped_column(Float)
 
     device: Mapped[Device] = relationship(back_populates="reports")
+
+
+class SchemaRevision(Base):
+    __tablename__ = "schema_revision"
+    version: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+
+
+class RetiredReport(Base):
+    """Keep the uniqueness invariant after discarding historical payloads."""
+
+    __tablename__ = "retired_reports"
+    report_uuid: Mapped[str] = mapped_column(String(36), primary_key=True)

@@ -1,18 +1,35 @@
-table ip nat {
-	chain DOCKER {
-		iifname "docker0" counter packets 0 bytes 0 return
-	}
-	chain POSTROUTING {
-		type nat hook postrouting priority srcnat; policy accept;
-		oifname != "docker0" ip saddr 172.17.0.0/16 counter packets 0 bytes 0 masquerade
-	}
-}
-table ip filter {
-	chain FORWARD {
-		type filter hook forward priority filter; policy drop;
-		counter packets 0 bytes 0 jump DOCKER-USER
-	}
-	chain INPUT {
-		type filter hook input priority filter; policy accept;
-	}
+{
+  "nftables": [
+    {
+      "chain": {
+        "family": "inet",
+        "table": "filter",
+        "hook": "input",
+        "name": "INPUT",
+        "policy": "accept"
+      }
+    },
+    {
+      "chain": {
+        "family": "inet",
+        "table": "filter",
+        "name": "FORWARD",
+        "hook": "forward",
+        "policy": "drop"
+      }
+    },
+    {
+      "rule": {
+        "family": "inet",
+        "table": "filter",
+        "chain": "INPUT",
+        "expr": [
+          {
+            "accept": null
+          }
+        ],
+        "comment": "drop reject"
+      }
+    }
+  ]
 }

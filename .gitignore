@@ -9,6 +9,7 @@ venv/
 .pytest_cache/
 .ruff_cache/
 .coverage
+.coverage.*
 coverage.xml
 htmlcov/
 build/
@@ -17,3 +18,5 @@ dist/
 # local agent state when testing with --config/--queue-dir in the repo
 agent.json
 queue/
+admin.users
+*.whl

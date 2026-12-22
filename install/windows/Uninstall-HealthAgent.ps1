@@ -19,9 +19,28 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'AgentPaths.ps1')
 
 $TaskName = 'Endpoint Health Agent'
 $DataDir = Join-Path $env:ProgramData 'EndpointHealthAgent'
+
+$VenvDir = Join-Path $InstallDir 'venv'
+if (Test-Path -LiteralPath $VenvDir) {
+    Assert-AgentDirectory -LiteralPath $InstallDir -Private
+    Assert-AgentTree -LiteralPath $VenvDir
+    foreach ($marker in @('pyvenv.cfg', 'Lib\site-packages\eha_agent\__init__.py')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $VenvDir $marker) -PathType Leaf)) {
+            throw "Refusing to remove an unrecognized environment at $VenvDir"
+        }
+    }
+}
+if ($RemoveData -and (Test-Path -LiteralPath $DataDir)) {
+    Assert-AgentDirectory -LiteralPath $DataDir -Private
+    Assert-AgentTree -LiteralPath $DataDir
+    foreach ($child in (Get-ChildItem -LiteralPath $DataDir -Force)) {
+        if ($child.Name -notin @('agent.json', 'queue')) { throw "Unexpected file in $DataDir" }
+    }
+}
 
 if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
     if ($PSCmdlet.ShouldProcess($TaskName, 'Unregister scheduled task')) {
@@ -29,8 +48,8 @@ if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
     }
 }
 
-if ((Test-Path -LiteralPath $InstallDir) -and $PSCmdlet.ShouldProcess($InstallDir, 'Remove program files')) {
-    Remove-Item -LiteralPath $InstallDir -Recurse -Force
+if ((Test-Path -LiteralPath $VenvDir) -and $PSCmdlet.ShouldProcess($VenvDir, 'Remove verified agent environment')) {
+    Remove-Item -LiteralPath $VenvDir -Recurse -Force
 }
 
 if ($RemoveData -and (Test-Path -LiteralPath $DataDir) -and $PSCmdlet.ShouldProcess($DataDir, 'Remove config, token and queued reports')) {

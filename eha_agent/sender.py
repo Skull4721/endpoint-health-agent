@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Protocol
 
 from .outbox import Outbox
+from .private_file import write_json
 from .timeutil import isoformat, parse_datetime
 from .transport import Response, TransportError
 
@@ -46,7 +47,11 @@ def compute_backoff(
     """Exponential backoff with "equal jitter": between half and all of base * 2^(n-1), capped."""
     if failures <= 0:
         return 0.0
-    ceiling = min(cap, base * 2 ** (failures - 1))
+    ceiling = min(base, cap)
+    for _ in range(failures - 1):
+        if ceiling >= cap or ceiling <= 0:
+            break
+        ceiling = min(cap, ceiling * 2)
     return ceiling / 2 + rand() * ceiling / 2
 
 
@@ -59,18 +64,14 @@ class BackoffState:
     def load(cls, path: Path) -> BackoffState:
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-            return cls(int(raw.get("failures", 0)), parse_datetime(raw.get("next_attempt_at")))
-        except (OSError, ValueError, json.JSONDecodeError):
+            if not isinstance(raw, dict):
+                return cls()
+            return cls(max(0, int(raw.get("failures", 0))), parse_datetime(raw.get("next_attempt_at")))
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError):
             return cls()
 
     def save(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(
-            json.dumps({"failures": self.failures, "next_attempt_at": isoformat(self.next_attempt_at)}),
-            encoding="utf-8",
-        )
-        tmp.replace(path)
+        write_json(path, {"failures": self.failures, "next_attempt_at": isoformat(self.next_attempt_at)})
 
 
 @dataclass
@@ -78,14 +79,16 @@ class FlushResult:
     sent: int = 0
     duplicates: int = 0
     rejected: int = 0
+    conflicts: int = 0
     remaining: int = 0
     skipped_until: datetime | None = None
     error: str | None = None
+    auth_failed: bool = False
     rejections: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
-        return self.error is None and self.skipped_until is None
+        return self.error is None and self.skipped_until is None and not self.rejected and not self.remaining
 
 
 @dataclass
@@ -109,26 +112,32 @@ class Sender:
             result.remaining = len(self.outbox)
             return result
 
-        for item in self.outbox.pending():
+        for item in self.outbox.iter_pending():
             try:
                 response = self._post_with_retry(item.payload)
             except TransportError as exc:
                 result.error = f"server unreachable: {exc}"
                 break
-            if 200 <= response.status < 300:
+            if response.status == 202 and response.body.get("status") == "accepted":
                 self.outbox.remove(item)
                 result.sent += 1
-            elif response.status == 409:
+            elif response.status == 409 and response.body.get("detail") == "report already received":
                 # The server already has this report_id: an earlier attempt got
                 # through but the response was lost. Safe to drop.
                 self.outbox.remove(item)
                 result.duplicates += 1
+            elif response.status == 409:
+                # Keep disputed data for investigation without blocking the next report.
+                result.conflicts += 1
+                log.error("report identity conflict retained in %s", item.path.name)
+                continue
             elif response.status in PERMANENT_REJECTIONS:
                 # Retrying an invalid report will never succeed; drop it, keep the reason.
                 self.outbox.remove(item)
                 result.rejected += 1
-                result.rejections.append(f"{response.status}: {json.dumps(response.body)[:300]}")
+                result.rejections.append(f"{response.status}: report rejected")
             elif response.status in AUTH_FAILURES:
+                result.auth_failed = True
                 result.error = "device token rejected (revoked or wrong); re-enroll this device"
                 break
             else:
@@ -143,6 +152,8 @@ class Sender:
             log.warning("%s; next attempt after %s", result.error, isoformat(state.next_attempt_at))
         else:
             state = BackoffState()
+        if result.conflicts and not result.error:
+            result.error = "conflicting reports retained for investigation"
         state.save(self.state_path)
         return result
 

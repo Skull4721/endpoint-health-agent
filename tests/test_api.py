@@ -18,7 +18,9 @@ from eha_server.security import normalise_code
 
 class TestEnrollment:
     def test_code_is_single_use(self, client):
-        code = client.post("/api/v1/admin/enrollment-codes", auth=ADMIN, json={}).json()["code"]
+        code = client.post("/api/v1/admin/enrollment-codes", auth=ADMIN, headers={"X-EHA-Admin": "1"}, json={}).json()[
+            "code"
+        ]
         body = {"enrollment_code": code, "hostname": "WS-1", "os_family": "windows"}
         first = client.post("/api/v1/enroll", json=body)
         assert first.status_code == 201
@@ -35,7 +37,9 @@ class TestEnrollment:
         assert response.status_code == 403
 
     def test_expired_code(self, client, clock):
-        code = client.post("/api/v1/admin/enrollment-codes", auth=ADMIN, json={"ttl_hours": 1}).json()["code"]
+        code = client.post(
+            "/api/v1/admin/enrollment-codes", auth=ADMIN, headers={"X-EHA-Admin": "1"}, json={"ttl_hours": 1}
+        ).json()["code"]
         clock.advance(hours=1, seconds=1)
         response = client.post(
             "/api/v1/enroll", json={"enrollment_code": code, "hostname": "WS-1", "os_family": "windows"}
@@ -43,7 +47,9 @@ class TestEnrollment:
         assert response.status_code == 403
 
     def test_code_typed_in_lower_case_without_dashes(self, client):
-        code = client.post("/api/v1/admin/enrollment-codes", auth=ADMIN, json={}).json()["code"]
+        code = client.post("/api/v1/admin/enrollment-codes", auth=ADMIN, headers={"X-EHA-Admin": "1"}, json={}).json()[
+            "code"
+        ]
         typed = code.replace("-", "").lower()
         response = client.post(
             "/api/v1/enroll", json={"enrollment_code": typed, "hostname": "WS-1", "os_family": "windows"}
@@ -54,7 +60,9 @@ class TestEnrollment:
         assert normalise_code(" abcd efgh-ijkl mnop ") == "ABCD-EFGH-IJKL-MNOP"
 
     def test_only_hashes_are_stored(self, client):
-        code = client.post("/api/v1/admin/enrollment-codes", auth=ADMIN, json={}).json()["code"]
+        code = client.post("/api/v1/admin/enrollment-codes", auth=ADMIN, headers={"X-EHA-Admin": "1"}, json={}).json()[
+            "code"
+        ]
         token = client.post(
             "/api/v1/enroll", json={"enrollment_code": code, "hostname": "WS-1", "os_family": "windows"}
         ).json()["device_token"]
@@ -95,7 +103,7 @@ class TestDeviceAuth:
     def test_revoked_token(self, client):
         device_id, token = enroll(client)
         assert client.post("/api/v1/reports", json=sample_report(), headers=bearer(token)).status_code == 202
-        revoked = client.post(f"/api/v1/admin/devices/{device_id}/revoke", auth=ADMIN)
+        revoked = client.post(f"/api/v1/admin/devices/{device_id}/revoke", auth=ADMIN, headers={"X-EHA-Admin": "1"})
         assert revoked.status_code == 200
         response = client.post("/api/v1/reports", json=sample_report(), headers=bearer(token))
         assert response.status_code == 401
@@ -105,10 +113,17 @@ class TestDeviceAuth:
 
     def test_revoke_is_idempotent_and_unknown_device(self, client):
         device_id, _ = enroll(client)
-        first = client.post(f"/api/v1/admin/devices/{device_id}/revoke", auth=ADMIN).json()
-        second = client.post(f"/api/v1/admin/devices/{device_id}/revoke", auth=ADMIN).json()
+        first = client.post(
+            f"/api/v1/admin/devices/{device_id}/revoke", auth=ADMIN, headers={"X-EHA-Admin": "1"}
+        ).json()
+        second = client.post(
+            f"/api/v1/admin/devices/{device_id}/revoke", auth=ADMIN, headers={"X-EHA-Admin": "1"}
+        ).json()
         assert first == second
-        assert client.post("/api/v1/admin/devices/nope/revoke", auth=ADMIN).status_code == 404
+        assert (
+            client.post("/api/v1/admin/devices/nope/revoke", auth=ADMIN, headers={"X-EHA-Admin": "1"}).status_code
+            == 404
+        )
 
     def test_replayed_report_is_rejected(self, client):
         _, token = enroll(client)

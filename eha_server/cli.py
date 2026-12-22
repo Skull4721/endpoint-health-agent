@@ -3,22 +3,23 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import URL, select
 from sqlalchemy.orm import Session
 
 from eha_agent.timeutil import utcnow
 
 from .db import Database, init_db
 from .models import Device
-from .services import ServiceError, create_enrollment_code, revoke_device
+from .services import ServiceError, create_enrollment_code, prune_reports, revoke_device
 from .settings import Settings
 
 DEMO_PASSWORD = "demo-only-password"  # noqa: S105 - local demo credential, documented as such
@@ -28,11 +29,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="eha-server", description="Endpoint health server")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    account = sub.add_parser("admin-record", help="print a named, salted administrator record")
+    account.add_argument("username")
     serve = sub.add_parser("serve", help="run the web server")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8112)
 
-    sub.add_parser("init-db", help="create tables")
+    sub.add_parser("init-db", help="create or upgrade tables")
+    prune = sub.add_parser("prune", help="preview report retention cleanup")
+    prune.add_argument("--days", type=int, default=90)
+    prune.add_argument("--apply", action="store_true", help="delete old history, retaining latest observations and IDs")
 
     code = sub.add_parser("create-code", help="create a one-time enrollment code")
     code.add_argument("--label")
@@ -95,23 +101,33 @@ def _serve(settings: Settings, host: str, port: int) -> None:
 
     from .app import create_app
 
-    uvicorn.run(create_app(settings), host=host, port=port, proxy_headers=True)
+    uvicorn.run(create_app(settings), host=host, port=port, proxy_headers=True, access_log=False)
 
 
-def cmd_demo(settings: Settings, args: argparse.Namespace) -> int:
+def cmd_demo(args: argparse.Namespace) -> int:
     import httpx
     import uvicorn
 
     from .app import create_app
     from .simulator import align_demo_timestamps, simulate
 
-    db_path = Path(args.db)
-    for suffix in ("", "-wal", "-shm"):
-        Path(f"{db_path}{suffix}").unlink(missing_ok=True)
-    settings = replace(
-        settings,
-        database_url=f"sqlite:///{db_path}",
-        admin_password=settings.admin_password or DEMO_PASSWORD,
+    # Atomically reserve a new file. SQLite can also replay old sidecars.
+    db_path = Path(args.db).absolute()
+    if "?" in str(db_path):
+        print("Choose a demo path without a question mark.", file=sys.stderr)
+        return 1
+    try:
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = Path(f"{db_path}{suffix}")
+            if sidecar.exists() or sidecar.is_symlink():
+                raise FileExistsError(str(sidecar))
+        os.close(os.open(db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    except OSError as exc:
+        print(f"Cannot reserve demo database ({exc}). Choose a new --db path.", file=sys.stderr)
+        return 1
+    settings = Settings(
+        database_url=URL.create("sqlite", database=str(db_path)).render_as_string(),
+        admin_password=DEMO_PASSWORD,
     )
     app = create_app(settings)
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=args.port, log_level="warning"))
@@ -123,7 +139,7 @@ def cmd_demo(settings: Settings, args: argparse.Namespace) -> int:
         time.sleep(0.1)
 
     base_url = f"http://127.0.0.1:{args.port}"
-    with httpx.Client(base_url=base_url, timeout=30) as client:
+    with httpx.Client(base_url=base_url, timeout=30, trust_env=False) as client:
         result = simulate(client, (settings.admin_username, settings.admin_password), utcnow())
     with app.state.eha.db.sessions() as session:
         align_demo_timestamps(session)
@@ -135,7 +151,7 @@ def cmd_demo(settings: Settings, args: argparse.Namespace) -> int:
         thread.join()
         app.state.eha.db.engine.dispose()
         return 0
-    print(f"\nDashboard: {base_url}/  (user '{settings.admin_username}', password '{settings.admin_password}')")
+    print(f"\nDashboard: {base_url}/  (see README for demo login)")
     print("These credentials are for this local demo only. Press Ctrl+C to stop.")
     try:
         while thread.is_alive():
@@ -148,8 +164,43 @@ def cmd_demo(settings: Settings, args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not 1 <= getattr(args, "port", 8112) <= 65535:
+        parser.error("port must be between 1 and 65535")
+    if args.command == "create-code":
+        if args.ttl_hours is not None and not 1 <= args.ttl_hours <= 720:
+            parser.error("TTL must be between 1 and 720 hours")
+        if len(args.label or "") > 200:
+            parser.error("label exceeds 200 characters")
+    if args.command == "admin-record":
+        from getpass import getpass
+
+        from .access import account_record
+
+        if not sys.stdin.isatty():
+            parser.error("admin-record requires a terminal")
+        first = getpass()
+        if first != getpass("Confirm password: "):
+            parser.error("passwords differ")
+        try:
+            print(account_record(args.username, first))
+        except ValueError as exc:
+            parser.error(str(exc))
+        return 0
+    if args.command == "demo":
+        return cmd_demo(args)
     settings = Settings.from_env()
+    if args.command == "prune":
+        if (
+            not 1 <= args.days <= 36500
+            or args.days * 1440 <= settings.max_report_age_hours * 60 + settings.max_clock_skew_minutes
+        ):
+            parser.error("retention must exceed the report acceptance window and be at most 36500 days")
+        with _session(settings) as session:
+            count = prune_reports(session, utcnow() - timedelta(days=args.days), apply=args.apply)
+        print("Removed" if args.apply else "Would remove", count, "historical reports")
+        return 0
     if args.command == "serve":
         _serve(settings, args.host, args.port)
         return 0
@@ -164,8 +215,6 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_list_devices(settings)
     if args.command == "revoke":
         return cmd_revoke(settings, args.device_id)
-    if args.command == "demo":
-        return cmd_demo(settings, args)
     return 2  # pragma: no cover - argparse rejects unknown commands
 
 

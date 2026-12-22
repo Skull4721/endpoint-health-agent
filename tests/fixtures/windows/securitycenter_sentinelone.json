@@ -1,1 +1,1 @@
-[{"displayName":"Windows Defender","productState":393472},{"displayName":"SentinelOne Agent","productState":266240}]
+[{"name":"Windows Defender","state":1,"signatures":1},{"name":"SentinelOne Agent","state":0,"signatures":1}]
