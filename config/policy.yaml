@@ -10,7 +10,7 @@
 #   fix         guidance shown to the help desk tech on the device page: one text, or
 #               separate "windows:" / "linux:" texts so techs only see what applies
 #
-# The server reads this file at startup. Restart it after editing.
+# The server loads the policy at startup.
 
 version: 1
 stale_after_hours: 24
