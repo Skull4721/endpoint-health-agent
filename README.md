@@ -110,64 +110,12 @@ eha_server/
   fleet.py                 stale/compliant classification, sorting, CSV, sparklines (no I/O)
   services.py              enrollment, auth, ingest (database)
   api.py, web.py           JSON API and dashboard routes
-  simulator.py             demo fleet
+  simulator.py             synthetic fleet for local testing
 config/policy.yaml         the compliance policy
 install/windows/           Install-HealthAgent.ps1, Uninstall-HealthAgent.ps1
 install/linux/             systemd service + timer, install.sh
 tests/fixtures/            recorded Windows (JSON) and Linux (text) command output
 ```
-
-## Run the demo
-
-You need Python 3.11 or newer.
-
-**Windows (PowerShell)**
-
-```powershell
-git clone https://github.com/Skull4721/endpoint-health-agent.git
-cd endpoint-health-agent
-py -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-python -m eha_server demo
-```
-
-**macOS / Linux**
-
-```bash
-git clone https://github.com/Skull4721/endpoint-health-agent.git
-cd endpoint-health-agent
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-python -m eha_server demo
-```
-
-Open http://127.0.0.1:8112/ and log in as `admin` / `demo-only-password`. That password exists
-only for the local demo; the real server refuses admin access until you configure credentials.
-
-`demo` ignores production settings and requires a new database path. For later runs use
-`python -m eha_server demo --db demo-2.db` with a fresh filename. Use synthetic data only.
-
-The demo creates a fresh `demo.db` (SQLite), starts the server, enrolls 25 simulated devices through
-the API and sends about 500 reports (509 in the recorded demo). The simulated fleet comes out as 13 non-compliant,
-3 stale and 9 compliant. The screenshots also include one real agent (the `vm` device) enrolled as
-shown below, which is why they show 14 non-compliant.
-
-To try an agent on a disposable test machine, open a second terminal (same venv). Keep sensitive data out of the demo.
-
-```bash
-# create a one-time enrollment code
-curl -u admin:demo-only-password -H "X-EHA-Admin: 1" -H "Content-Type: application/json" -d "{}" \
-     http://127.0.0.1:8112/api/v1/admin/enrollment-codes
-
-python -m eha_agent enroll --server http://127.0.0.1:8112 \
-       --config ./agent.json --queue-dir ./queue
-python -m eha_agent run --config ./agent.json
-```
-
-Run `python -m eha_agent collect --pretty` to print a report without sending anything.
-(On Windows some checks need an elevated PowerShell, for example BitLocker.)
 
 ## Real agent run on a Linux machine
 
